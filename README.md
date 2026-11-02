@@ -1,6 +1,6 @@
 # 飞书学习助手
 
-当前仓库已包含 PR1 基础设施与 PR2 AI 卡片生成：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查，以及可替换的卡片草稿生成器。飞书接入、卡片持久化、FSRS 排期与提醒调度尚未实现。
+当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成与 PR3 FSRS 复习排期：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器，以及卡片激活、复习评分、复习记录写入和到期队列。飞书接入、提醒调度与复习会话 UI 尚未实现。
 
 ## 环境要求
 
@@ -96,6 +96,35 @@ finally:
 
 当前没有新增业务路由，`/healthz` 行为不变。
 
+## FSRS 复习排期
+
+PR3 使用 [Py-FSRS](https://github.com/open-spaced-repetition/py-fsrs) 并精确锁定 `fsrs==6.3.2`，不安装 optimizer 相关可选依赖。调度器使用 `Scheduler(enable_fuzzing=False)`，`desired_retention` 保持默认 `0.9`；MVP 阶段关闭随机模糊以保证测试和排期结果可复现。
+
+`app/scheduling/fsrs_adapter.py` 是纯领域适配层，不接触数据库：
+
+- `new_card(card_uuid, now)` 创建 FSRS `Learning` 状态，`due == now`；
+- `review(card_state, rating, reviewed_at)` 调用官方 `Scheduler.review_card()`，返回新状态和官方 `ReviewLog`；
+- `serialize_state()` / `deserialize_state()` 使用官方 `to_dict()` / `from_dict()`，不手写字段转换。
+
+FSRS 内部 `card_id` 由卡片 UUID 确定性转换（`UUID(card_uuid).int`），不依赖时间、随机数或数据库自增。所有时间必须带时区并统一转为 UTC；Py-FSRS 只接受 UTC，naive 时间或本地时区会在进入算法前被拒绝。`FsrsCardState` 使用 Pydantic 严格校验（`extra="forbid"`）卡片 ID、状态、步骤、stability、difficulty、UTC `due` 与可选 `last_review`；非法 JSON、缺字段、非法状态或非 UTC 时间统一抛出 `InvalidFsrsStateError`，异常信息不包含卡片正文或完整 FSRS 载荷。
+
+`app/services/review_service.py` 提供三个操作，全部由调用方传入 SQLAlchemy `Session`，成功时显式提交，异常向上传播并由会话层回滚：
+
+- `activate_card(session, *, card_id, user_id, now=None)`：仅 `DRAFT` 卡片可首次激活为 `ACTIVE`，初始化 FSRS、写入 `cards.fsrs` 并将 `due_at` 设为 FSRS 到期时间；已激活卡片重复调用是幂等的，不会重置进度或修改到期时间；`SUSPENDED`、`DELETED`、不存在或其他用户的卡片会被拒绝；`DRAFT` 但已存在 FSRS 数据视为损坏并拒绝覆盖。
+- `review_card(session, *, card_id, user_id, rating, reviewed_at=None)`：仅 `ACTIVE` 且已到期的卡片可复习，未到期返回 `CardNotDueError`，不做提前复习。校验存储的 FSRS 状态与 `cards.due_at` 一致后调用官方调度器，更新 `cards.fsrs`、`cards.due_at`、`cards.updated_at`，并写入一条 `review_logs`（评分、复习时间、评分前后到期时间）；任一步失败时卡片与日志一起回滚。
+- `list_due_cards(session, *, user_id, now=None, limit=20)`：只返回 `ACTIVE`、`due_at` 非空且 `<= now` 的卡片，按 `due_at`、`id` 升序稳定排序，`limit` 限制为 1–50；只读取数据库，不修改状态。
+
+评分使用 1–4 的整数枚举，与 FSRS 官方评分一一对应：
+
+| 评分 | 含义 |
+| --- | --- |
+| 1 `AGAIN` | 完全忘记，需要重学 |
+| 2 `HARD` | 回忆困难，勉强答对 |
+| 3 `GOOD` | 正常回忆，答对 |
+| 4 `EASY` | 轻松答对 |
+
+`reviewed_at` 缺省使用当前 UTC 时间；naive 时间被拒绝，带非 UTC 时区的时间会先转换为 UTC。PR3 不实现飞书消息、提醒发送、复习会话状态机、卡片确认 UI 或任何新公开路由，这些属于 PR4/PR5。
+
 ## 启动
 
 ```bash
@@ -142,6 +171,8 @@ app/
   db/                引擎、Session、ORM 模型、UTC 时间类型
   domain/cards.py    卡片草稿领域模型与校验
   domain/types.py    领域枚举、UUID 与 UTC 辅助函数
+  scheduling/        FSRS 适配器、状态 DTO、类型化异常
+  services/          复习激活、评分与到期队列服务
   factory.py         FastAPI 应用工厂
   main.py            Uvicorn 入口
 alembic/             Alembic 配置与迁移
@@ -164,4 +195,4 @@ tests/               测试
 
 ## 后续阶段
 
-当前仍不包含飞书长连接、数据库卡片持久化、FSRS 算法、定时提醒、管理页面或部署脚本。PR2 只提供卡片草稿生成；状态流转、持久化和排期将在后续 PR 中实现。
+当前仍不包含飞书长连接、提醒发送、复习会话状态机、管理页面或部署脚本。PR3 已提供卡片激活、FSRS 评分排期、复习记录持久化与到期队列服务，但尚未接入任何消息渠道或 HTTP 路由；飞书接入、提醒调度与交互流程将在 PR4/PR5 中实现。

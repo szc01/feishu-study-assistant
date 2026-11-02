@@ -1,0 +1,590 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import Engine, func, select
+from sqlalchemy.orm import Session
+
+from app.db.engine import create_engine_from_url
+from app.db.models import Card, ReviewLog, Source, User
+from app.domain.types import CardStatus, ReviewRating
+from app.scheduling.errors import (
+    CardNotDueError,
+    CardNotFoundError,
+    CardNotReviewableError,
+    FsrsSchedulingError,
+    InvalidFsrsStateError,
+)
+from app.scheduling.fsrs_adapter import FsrsAdapter
+from app.scheduling.schemas import ActivationResult
+from app.services.review_service import ReviewService
+
+_NOW = datetime(2026, 11, 2, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def database_engine(migrated_database: tuple[str, Path]) -> Iterator[Engine]:
+    database_url, _ = migrated_database
+    engine = create_engine_from_url(database_url)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def session(database_engine: Engine) -> Iterator[Session]:
+    with Session(database_engine, expire_on_commit=False) as session:
+        yield session
+
+
+@pytest.fixture
+def service() -> ReviewService:
+    return ReviewService()
+
+
+@pytest.fixture
+def adapter() -> FsrsAdapter:
+    return FsrsAdapter()
+
+
+def _create_user(session: Session, external_id: str = "ou_review_user") -> User:
+    user = User(channel="feishu", external_id=external_id, chat_id="oc_review_chat")
+    session.add(user)
+    session.commit()
+    return user
+
+
+def _create_card(
+    session: Session,
+    user: User,
+    *,
+    status: CardStatus = CardStatus.DRAFT,
+    front: str = "问题",
+) -> Card:
+    source = Source(user_id=user.id, content="FSRS 测试学习材料")
+    session.add(source)
+    session.commit()
+    card = Card(
+        user_id=user.id,
+        source_id=source.id,
+        front=front,
+        back="答案",
+        status=status,
+    )
+    session.add(card)
+    session.commit()
+    return card
+
+
+def _activate(
+    session: Session,
+    service: ReviewService,
+    card: Card,
+    user: User,
+    *,
+    now: datetime = _NOW,
+) -> ActivationResult:
+    return service.activate_card(session, card_id=card.id, user_id=user.id, now=now)
+
+
+def _make_active_card(
+    session: Session,
+    user: User,
+    adapter: FsrsAdapter,
+    due_at: datetime,
+) -> Card:
+    card = _create_card(session, user)
+    state = adapter.new_card(card.id, due_at)
+    card.status = CardStatus.ACTIVE
+    card.fsrs = adapter.serialize_state(state)
+    card.due_at = due_at
+    session.commit()
+    return card
+
+
+def _review_logs(session: Session) -> list[ReviewLog]:
+    return list(session.scalars(select(ReviewLog).order_by(ReviewLog.reviewed_at)))
+
+
+def test_activate_draft_card_sets_active(session: Session, service: ReviewService) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+
+    result = _activate(session, service, card, user)
+
+    assert result.status is CardStatus.ACTIVE
+    assert result.card_id == card.id
+    assert card.status is CardStatus.ACTIVE
+
+
+def test_activate_writes_fsrs_state_and_due_at(
+    session: Session,
+    service: ReviewService,
+    adapter: FsrsAdapter,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+
+    result = _activate(session, service, card, user)
+
+    assert card.fsrs is not None
+    assert card.due_at == _NOW
+    assert result.due_at == _NOW
+    state = adapter.deserialize_state(card.fsrs)
+    assert state.due == _NOW
+    assert state == result.fsrs_state
+
+
+def test_repeated_activation_is_idempotent(session: Session, service: ReviewService) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    first = _activate(session, service, card, user)
+    stored_payload = dict(card.fsrs or {})
+    stored_due = card.due_at
+
+    second = _activate(
+        session,
+        service,
+        card,
+        user,
+        now=_NOW + timedelta(days=3),
+    )
+
+    assert second.due_at == first.due_at == stored_due
+    assert card.due_at == stored_due
+    assert card.fsrs == stored_payload
+    assert card.status is CardStatus.ACTIVE
+
+
+@pytest.mark.parametrize("status", [CardStatus.SUSPENDED, CardStatus.DELETED])
+def test_activate_rejects_suspended_or_deleted_card(
+    session: Session,
+    service: ReviewService,
+    status: CardStatus,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user, status=status)
+
+    with pytest.raises(CardNotReviewableError):
+        _activate(session, service, card, user)
+
+
+def test_activate_rejects_unknown_card(session: Session, service: ReviewService) -> None:
+    user = _create_user(session)
+
+    with pytest.raises(CardNotFoundError):
+        service.activate_card(
+            session,
+            card_id=str(uuid4()),
+            user_id=user.id,
+            now=_NOW,
+        )
+
+
+def test_activate_is_scoped_to_user(session: Session, service: ReviewService) -> None:
+    owner = _create_user(session, "ou_owner")
+    other = _create_user(session, "ou_other")
+    card = _create_card(session, owner)
+
+    with pytest.raises(CardNotFoundError):
+        service.activate_card(session, card_id=card.id, user_id=other.id, now=_NOW)
+
+
+def test_activate_rejects_draft_with_existing_fsrs_state(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    damaged_payload = {"unexpected": "state"}
+    card.fsrs = damaged_payload
+    session.commit()
+
+    with pytest.raises(InvalidFsrsStateError):
+        _activate(session, service, card, user)
+
+    assert card.fsrs == damaged_payload
+    assert card.status is CardStatus.DRAFT
+
+
+def test_review_active_card_writes_review_log(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+
+    result = service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=ReviewRating.GOOD,
+        reviewed_at=_NOW,
+    )
+
+    logs = _review_logs(session)
+    assert len(logs) == 1
+    assert result.review_log_id == logs[0].id
+    assert logs[0].card_id == card.id
+    assert logs[0].user_id == user.id
+    assert logs[0].rating == int(ReviewRating.GOOD)
+    assert logs[0].reviewed_at == _NOW
+
+
+@pytest.mark.parametrize("rating", list(ReviewRating))
+def test_all_ratings_write_valid_review_log(
+    session: Session,
+    service: ReviewService,
+    rating: ReviewRating,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+
+    result = service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=rating,
+        reviewed_at=_NOW,
+    )
+
+    log = _review_logs(session)[0]
+    assert log.rating == int(rating)
+    assert result.rating is rating
+    assert result.fsrs_state.last_review == _NOW
+
+
+def test_review_log_due_before_equals_previous_due(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    activation = _activate(session, service, card, user)
+
+    service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=ReviewRating.GOOD,
+        reviewed_at=_NOW,
+    )
+
+    log = _review_logs(session)[0]
+    assert log.due_before == activation.due_at == _NOW
+
+
+def test_review_log_due_after_equals_new_fsrs_due(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+
+    result = service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=ReviewRating.EASY,
+        reviewed_at=_NOW,
+    )
+
+    log = _review_logs(session)[0]
+    assert log.due_after == result.due_after == result.fsrs_state.due
+    assert log.due_after > _NOW
+
+
+def test_card_due_at_matches_fsrs_json(
+    session: Session,
+    service: ReviewService,
+    adapter: FsrsAdapter,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+
+    result = service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=ReviewRating.GOOD,
+        reviewed_at=_NOW,
+    )
+
+    assert card.fsrs is not None
+    state = adapter.deserialize_state(card.fsrs)
+    assert state.due == card.due_at == result.due_after
+
+
+def test_review_rejects_draft_card(session: Session, service: ReviewService) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+
+    with pytest.raises(CardNotReviewableError):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=user.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW,
+        )
+
+    assert _review_logs(session) == []
+
+
+def test_review_rejects_card_before_due(session: Session, service: ReviewService) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    stored_payload = dict(card.fsrs or {})
+
+    with pytest.raises(CardNotDueError):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=user.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW - timedelta(seconds=1),
+        )
+
+    assert card.due_at == _NOW
+    assert card.fsrs == stored_payload
+    assert _review_logs(session) == []
+
+
+def test_review_is_scoped_to_user(session: Session, service: ReviewService) -> None:
+    owner = _create_user(session, "ou_review_owner")
+    other = _create_user(session, "ou_review_other")
+    card = _create_card(session, owner)
+    _activate(session, service, card, owner)
+
+    with pytest.raises(CardNotFoundError):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=other.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW,
+        )
+
+    assert _review_logs(session) == []
+
+
+def test_review_rejects_missing_fsrs_state(session: Session, service: ReviewService) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    card.fsrs = None
+    session.commit()
+
+    with pytest.raises(CardNotReviewableError):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=user.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW,
+        )
+
+
+def test_review_rejects_missing_due_at(session: Session, service: ReviewService) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    card.due_at = None
+    session.commit()
+
+    with pytest.raises(CardNotReviewableError):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=user.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW,
+        )
+
+
+def test_review_rejects_corrupt_fsrs_state(session: Session, service: ReviewService) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    card.fsrs = {"card_id": 1}
+    session.commit()
+
+    with pytest.raises(InvalidFsrsStateError):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=user.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW,
+        )
+
+
+def test_review_rejects_inconsistent_due(session: Session, service: ReviewService) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    card.due_at = _NOW + timedelta(minutes=5)
+    session.commit()
+
+    with pytest.raises(InvalidFsrsStateError):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=user.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW + timedelta(minutes=10),
+        )
+
+
+def test_review_rejects_naive_reviewed_at(session: Session, service: ReviewService) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+
+    with pytest.raises(FsrsSchedulingError):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=user.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=datetime(2026, 11, 2, 12, 0),
+        )
+
+    assert _review_logs(session) == []
+
+
+def test_review_converts_non_utc_aware_time(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    reviewed_at = _NOW.astimezone(timezone(timedelta(hours=8)))
+
+    result = service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=ReviewRating.GOOD,
+        reviewed_at=reviewed_at,
+    )
+
+    log = _review_logs(session)[0]
+    assert result.reviewed_at == _NOW
+    assert log.reviewed_at == _NOW
+    assert log.reviewed_at.tzinfo is UTC
+
+
+def test_review_commit_failure_rolls_back_card_and_log(
+    session: Session,
+    database_engine: Engine,
+    service: ReviewService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    stored_payload = dict(card.fsrs or {})
+    stored_due = card.due_at
+    card_id = card.id
+
+    def _fail_commit() -> None:
+        raise RuntimeError("forced commit failure")
+
+    monkeypatch.setattr(session, "commit", _fail_commit)
+
+    with pytest.raises(RuntimeError):
+        service.review_card(
+            session,
+            card_id=card_id,
+            user_id=user.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW,
+        )
+
+    with Session(database_engine) as fresh_session:
+        stored_card = fresh_session.get(Card, card_id)
+        assert stored_card is not None
+        assert stored_card.fsrs == stored_payload
+        assert stored_card.due_at == stored_due
+        assert fresh_session.scalar(select(func.count()).select_from(ReviewLog)) == 0
+
+
+def test_list_due_cards_filters_status_and_due(
+    session: Session,
+    service: ReviewService,
+    adapter: FsrsAdapter,
+) -> None:
+    user = _create_user(session)
+    active_due = _make_active_card(session, user, adapter, _NOW)
+    _make_active_card(session, user, adapter, _NOW + timedelta(hours=1))
+    draft = _create_card(session, user)
+    draft.due_at = _NOW
+    session.commit()
+    suspended = _make_active_card(session, user, adapter, _NOW)
+    suspended.status = CardStatus.SUSPENDED
+    session.commit()
+    deleted = _make_active_card(session, user, adapter, _NOW)
+    deleted.status = CardStatus.DELETED
+    session.commit()
+    active_without_due = _make_active_card(session, user, adapter, _NOW)
+    active_without_due.due_at = None
+    session.commit()
+
+    due_cards = service.list_due_cards(session, user_id=user.id, now=_NOW)
+
+    assert [card.card_id for card in due_cards] == [active_due.id]
+    assert due_cards[0].due_at == _NOW
+    assert due_cards[0].front == active_due.front
+
+
+def test_list_due_cards_orders_by_due_then_id(
+    session: Session,
+    service: ReviewService,
+    adapter: FsrsAdapter,
+) -> None:
+    user = _create_user(session)
+    later = _make_active_card(session, user, adapter, _NOW + timedelta(hours=1))
+    first = _make_active_card(session, user, adapter, _NOW)
+    second = _make_active_card(session, user, adapter, _NOW)
+    tied_ids = sorted([first.id, second.id])
+
+    due_cards = service.list_due_cards(
+        session,
+        user_id=user.id,
+        now=_NOW + timedelta(hours=2),
+    )
+
+    assert [card.card_id for card in due_cards] == [*tied_ids, later.id]
+
+
+def test_list_due_cards_limit_boundaries(
+    session: Session,
+    service: ReviewService,
+    adapter: FsrsAdapter,
+) -> None:
+    user = _create_user(session)
+    for index in range(3):
+        _make_active_card(session, user, adapter, _NOW - timedelta(minutes=index))
+
+    assert len(service.list_due_cards(session, user_id=user.id, now=_NOW, limit=1)) == 1
+    assert len(service.list_due_cards(session, user_id=user.id, now=_NOW, limit=50)) == 3
+
+
+@pytest.mark.parametrize("limit", [0, -1, 51, True, False])
+def test_list_due_cards_rejects_invalid_limit(
+    session: Session,
+    service: ReviewService,
+    limit: int,
+) -> None:
+    with pytest.raises(ValueError):
+        service.list_due_cards(session, user_id="missing", limit=limit)
