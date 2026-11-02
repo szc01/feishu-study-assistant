@@ -33,6 +33,14 @@ def _collapse_whitespace(value: str) -> str:
     return _WHITESPACE_RE.sub(" ", value).strip()
 
 
+def _validate_max_cards_override(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_CARDS:
+        raise ValueError(f"max_cards 覆盖值必须是 1 到 {_MAX_CARDS} 的整数")
+    return value
+
+
 class CardDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -76,6 +84,15 @@ class CardDraft(BaseModel):
         return stripped or None
 
 
+def _validate_source_quotes(cards: Iterable[CardDraft], source_text: str) -> None:
+    normalized_source = _collapse_whitespace(source_text)
+    for card in cards:
+        if card.source_quote is None:
+            continue
+        if _collapse_whitespace(card.source_quote) not in normalized_source:
+            raise ValueError("source_quote 必须来自 source_text")
+
+
 class GenerateCardsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -110,6 +127,9 @@ class GenerateCardsResult(BaseModel):
 
     @model_validator(mode="after")
     def _deduplicate_and_limit_cards(self, info: ValidationInfo) -> Self:
+        source_text = _source_text_from_context(info)
+        if source_text is not None:
+            _validate_source_quotes(self.cards, source_text)
         deduplicated: list[CardDraft] = []
         seen: set[str] = set()
         for card in self.cards:
@@ -136,15 +156,22 @@ class GenerateCardsResult(BaseModel):
         model: str | None = None,
         max_cards: int | None = None,
     ) -> Self:
-        limit = request.max_cards if max_cards is None else min(request.max_cards, max_cards)
+        override = _validate_max_cards_override(max_cards)
+        limit = request.max_cards if override is None else min(request.max_cards, override)
         return cls.model_validate(
             {"cards": list(cards), "provider": provider, "model": model},
-            context={"max_cards": limit},
+            context={"max_cards": limit, "source_text": request.source_text},
         )
+
+
+def _source_text_from_context(info: ValidationInfo) -> str | None:
+    if info.context is None:
+        return None
+    candidate = info.context.get("source_text")
+    return candidate if isinstance(candidate, str) else None
 
 
 def _max_cards_from_context(info: ValidationInfo) -> int | None:
     if info.context is None:
         return None
-    candidate = info.context.get("max_cards")
-    return candidate if isinstance(candidate, int) and candidate >= 1 else None
+    return _validate_max_cards_override(info.context.get("max_cards"))

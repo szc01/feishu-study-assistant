@@ -38,14 +38,14 @@ cp .env.example .env
 | `APP_ENV` | 否 | `development` | `development`、`test` 或 `production` |
 | `LOG_LEVEL` | 否 | `INFO` | 应用日志级别，作用于 `app` 命名空间及根日志 |
 | `CARD_GENERATOR_PROVIDER` | 否 | `mock` | 卡片生成实现：`mock` 或 `llm` |
-| `LLM_BASE_URL` | `provider=llm` 时必填 | 无 | OpenAI-compatible API 根地址，例如 `https://api.example.com/v1` |
+| `LLM_BASE_URL` | `provider=llm` 时必填 | 无 | OpenAI-compatible API 根地址，必须是 HTTP/HTTPS URL 且不含认证信息、查询参数或片段，例如 `https://api.example.com/v1` |
 | `LLM_API_KEY` | `provider=llm` 时必填 | 无 | 模型 API Key，使用 SecretStr 管理 |
 | `LLM_MODEL` | `provider=llm` 时必填 | 无 | 模型名称 |
 | `LLM_TIMEOUT_SECONDS` | 否 | `30` | 单次请求超时秒数，范围 1–120 |
 | `LLM_MAX_RETRIES` | 否 | `2` | 可重试错误的最大重试次数，范围 0–3 |
 | `LLM_MAX_CARDS` | 否 | `10` | 单次生成卡片上限，范围 1–10 |
 
-缺少 `DATABASE_URL` 时应用拒绝启动。`CARD_GENERATOR_PROVIDER=mock` 无需任何 LLM 配置；切换为 `llm` 时必须同时提供 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL`，否则应用拒绝启动。`LLM_API_KEY` 不会出现在 Settings 的 repr 或日志中。
+缺少 `DATABASE_URL` 时应用拒绝启动。`CARD_GENERATOR_PROVIDER=mock` 无需任何 LLM 配置；切换为 `llm` 时必须同时提供 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL`，否则应用拒绝启动。非空的 `LLM_BASE_URL` 必须是合法的 HTTP/HTTPS URL；包含认证信息、查询参数或片段的地址会被拒绝，应用无法启动。`LLM_API_KEY` 不会出现在 Settings 的 repr 或日志中。
 
 ## 数据库与迁移
 
@@ -69,7 +69,7 @@ SQLite 连接启用 WAL、`foreign_keys` 和 5000ms `busy_timeout`，并使用 `
 
 ## AI 卡片生成
 
-PR2 只生成卡片草稿，不写入数据库、不调用飞书、不进入复习排期。`app/domain/cards.py` 定义 `CardDraft`、`GenerateCardsRequest` 和 `GenerateCardsResult`：正面最多 500 字、背面最多 2000 字、标签最多 5 个且每个最多 32 字，`source_quote` 可选且最多 1000 字。结果按规范化后的正面去重并保留首次出现顺序，且不会超过请求的 `max_cards`；超限直接报错，不会静默截断。AI 领域模型不包含 ORM 卡片、数据库 ID 或 FSRS 状态。
+PR2 只生成卡片草稿，不写入数据库、不调用飞书、不进入复习排期。`app/domain/cards.py` 定义 `CardDraft`、`GenerateCardsRequest` 和 `GenerateCardsResult`：正面最多 500 字、背面最多 2000 字、标签最多 5 个且每个最多 32 字，`source_quote` 可选且最多 1000 字；非空的 `source_quote` 必须在折叠连续空白后能作为 `source_text` 的子串找到（不做模糊匹配或去标点），否则校验失败。结果按规范化后的正面去重并保留首次出现顺序，且不会超过请求的 `max_cards`；超限直接报错，不会静默截断。AI 领域模型不包含 ORM 卡片、数据库 ID 或 FSRS 状态。
 
 `app/ai/` 提供可替换的 `CardGenerator` 协议和两种实现：
 

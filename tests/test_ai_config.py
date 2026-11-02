@@ -120,6 +120,68 @@ def test_llm_provider_requires_complete_configuration(overrides: dict[str, str])
         )
 
 
+def _llm_settings(base_url: str) -> Settings:
+    return Settings(
+        _env_file=None,
+        database_url="sqlite://",
+        card_generator_provider="llm",
+        llm_base_url=base_url,
+        llm_api_key="sk-test",
+        llm_model="test-model",
+    )
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://api.example.com/v1",
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:8000/v1",
+        "https://llm.example.test/v1/",
+    ],
+)
+def test_llm_provider_accepts_valid_base_urls(base_url: str) -> None:
+    settings = _llm_settings(base_url)
+
+    assert settings.llm_base_url == base_url
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "not-a-url",
+        "ftp://example.com/v1",
+        "file:///tmp/model",
+        "https://user:password@example.com/v1",
+        "https://example.com/v1?token=abc",
+        "https://example.com/v1#fragment",
+        "https://example.com/v 1",
+        "https://example.com:abc/v1",
+        "http:///v1",
+    ],
+)
+def test_llm_provider_rejects_invalid_base_urls(base_url: str) -> None:
+    with pytest.raises(ValidationError):
+        _llm_settings(base_url)
+
+
+def test_llm_base_url_validation_hides_url_secrets() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        _llm_settings("https://example.com/v1?token=super-secret")
+
+    assert "super-secret" not in str(exc_info.value)
+
+
+def test_invalid_base_url_rejected_even_with_mock_provider() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            database_url="sqlite://",
+            card_generator_provider="mock",
+            llm_base_url="not-a-url",
+        )
+
+
 def test_llm_provider_refuses_startup_when_configuration_missing(
     temp_directory: Path,
     monkeypatch: pytest.MonkeyPatch,

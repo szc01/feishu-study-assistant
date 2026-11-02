@@ -10,6 +10,8 @@ from app.domain.cards import (
     GenerateCardsResult,
 )
 
+_SOURCE_TEXT = "FSRS 是一种间隔重复算法。它根据记忆稳定性安排复习。"
+
 
 def _card(**overrides: object) -> CardDraft:
     payload: dict[str, object] = {
@@ -24,7 +26,7 @@ def _card(**overrides: object) -> CardDraft:
 
 
 def _result(cards: list[CardDraft]) -> GenerateCardsResult:
-    request = GenerateCardsRequest(source_text="学习材料")
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT)
     return GenerateCardsResult.from_request(
         request,
         cards=cards,
@@ -154,7 +156,7 @@ def test_result_deduplicates_fronts_preserving_first_occurrence() -> None:
 
 
 def test_result_deduplicates_before_applying_limit() -> None:
-    request = GenerateCardsRequest(source_text="内容", max_cards=2)
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT, max_cards=2)
     cards = [_card(front="问题 A"), _card(front="问题 A"), _card(front="问题 B")]
 
     result = GenerateCardsResult.from_request(request, cards=cards, provider="mock")
@@ -168,7 +170,7 @@ def test_result_requires_at_least_one_card() -> None:
 
 
 def test_result_rejects_more_than_request_limit() -> None:
-    request = GenerateCardsRequest(source_text="内容", max_cards=2)
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT, max_cards=2)
     cards = [_card(front=f"问题 {index}") for index in range(3)]
 
     with pytest.raises(ValidationError):
@@ -176,7 +178,7 @@ def test_result_rejects_more_than_request_limit() -> None:
 
 
 def test_result_accepts_exactly_request_limit() -> None:
-    request = GenerateCardsRequest(source_text="内容", max_cards=2)
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT, max_cards=2)
     cards = [_card(front=f"问题 {index}") for index in range(2)]
 
     result = GenerateCardsResult.from_request(request, cards=cards, provider="mock")
@@ -214,3 +216,110 @@ def test_result_forbids_extra_fields() -> None:
 
 def test_confidence_values_are_stable() -> None:
     assert {item.value for item in Confidence} == {"high", "medium", "low"}
+
+
+def test_result_accepts_source_quote_copied_from_source_text() -> None:
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT)
+
+    result = GenerateCardsResult.from_request(request, cards=[_card()], provider="mock")
+
+    assert result.cards[0].source_quote == "FSRS 是一种间隔重复算法。"
+
+
+def test_result_accepts_source_quote_with_only_whitespace_differences() -> None:
+    request = GenerateCardsRequest(source_text="FSRS   是一种\n间隔重复算法。")
+    card = _card(source_quote="FSRS 是一种 间隔重复算法。")
+
+    result = GenerateCardsResult.from_request(request, cards=[card], provider="mock")
+
+    assert result.cards[0].source_quote == "FSRS 是一种 间隔重复算法。"
+
+
+def test_result_rejects_source_quote_absent_from_source_text() -> None:
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT)
+    card = _card(source_quote="FSRS 是一种模糊匹配算法。")
+
+    with pytest.raises(ValidationError):
+        GenerateCardsResult.from_request(request, cards=[card], provider="mock")
+
+
+def test_result_requires_exact_quote_without_ignoring_punctuation() -> None:
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT)
+    card = _card(source_quote="FSRS 是一种间隔重复算法它根据记忆稳定性安排复习。")
+
+    with pytest.raises(ValidationError):
+        GenerateCardsResult.from_request(request, cards=[card], provider="mock")
+
+
+@pytest.mark.parametrize("source_quote", [None, "", "   "])
+def test_result_accepts_empty_source_quote(source_quote: str | None) -> None:
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT)
+
+    result = GenerateCardsResult.from_request(
+        request, cards=[_card(source_quote=source_quote)], provider="mock"
+    )
+
+    assert result.cards[0].source_quote is None
+
+
+def test_result_rejects_fake_quote_on_duplicate_card() -> None:
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT)
+    cards = [
+        _card(front="问题 A"),
+        _card(front="  问题   a  ", source_quote="不存在的原文"),
+    ]
+
+    with pytest.raises(ValidationError):
+        GenerateCardsResult.from_request(request, cards=cards, provider="mock")
+
+
+def test_result_uses_request_limit_when_override_is_none() -> None:
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT, max_cards=1)
+    cards = [_card(front="问题 A"), _card(front="问题 B")]
+
+    with pytest.raises(ValidationError):
+        GenerateCardsResult.from_request(
+            request, cards=cards, provider="mock", max_cards=None
+        )
+
+
+@pytest.mark.parametrize(("max_cards", "card_count"), [(1, 1), (10, 10)])
+def test_result_accepts_valid_max_cards_override(max_cards: int, card_count: int) -> None:
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT)
+    cards = [_card(front=f"问题 {index}") for index in range(card_count)]
+
+    result = GenerateCardsResult.from_request(
+        request, cards=cards, provider="mock", max_cards=max_cards
+    )
+
+    assert len(result.cards) == card_count
+
+
+@pytest.mark.parametrize("max_cards", [0, -1, 11, True, False])
+def test_result_rejects_invalid_max_cards_override(max_cards: int) -> None:
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT)
+
+    with pytest.raises(ValueError):
+        GenerateCardsResult.from_request(
+            request, cards=[_card()], provider="mock", max_cards=max_cards
+        )
+
+
+def test_result_does_not_accept_cards_when_override_is_zero() -> None:
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT, max_cards=1)
+    cards = [_card(front=f"问题 {index}") for index in range(3)]
+
+    with pytest.raises(ValueError):
+        GenerateCardsResult.from_request(
+            request, cards=cards, provider="mock", max_cards=0
+        )
+
+
+def test_result_override_cannot_exceed_request_limit() -> None:
+    request = GenerateCardsRequest(source_text=_SOURCE_TEXT, max_cards=1)
+    cards = [_card(front=f"问题 {index}") for index in range(2)]
+
+    with pytest.raises(ValidationError):
+        GenerateCardsResult.from_request(
+            request, cards=cards, provider="mock", max_cards=10
+        )

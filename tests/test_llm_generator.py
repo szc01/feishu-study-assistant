@@ -21,6 +21,7 @@ from app.domain.cards import GenerateCardsRequest
 _API_KEY = "sk-test-secret-key"
 _SOURCE_TEXT = "FSRS 是一种间隔重复算法。它根据记忆稳定性安排复习。"
 _MODEL_OUTPUT_MARKER = "MODEL-OUTPUT-MUST-NOT-LEAK"
+_FAKE_QUOTE = "FSRS 是一种模糊匹配算法。"
 
 
 def _card_payload(front: str = "FSRS 是什么？") -> dict[str, object]:
@@ -35,6 +36,12 @@ def _card_payload(front: str = "FSRS 是什么？") -> dict[str, object]:
 
 def _valid_payload() -> dict[str, object]:
     return {"cards": [_card_payload()]}
+
+
+def _fake_quote_payload() -> dict[str, object]:
+    card = _card_payload()
+    card["source_quote"] = _FAKE_QUOTE
+    return {"cards": [card]}
 
 
 def _completion(content: str) -> httpx.Response:
@@ -59,12 +66,13 @@ class RecordingSleep:
 def _make_generator(
     handler: Callable[[httpx.Request], Awaitable[httpx.Response]],
     *,
+    base_url: str = "https://llm.example.test/v1",
     max_retries: int = 2,
     max_cards: int = 10,
     sleep: RecordingSleep | None = None,
 ) -> OpenAICompatibleCardGenerator:
     return OpenAICompatibleCardGenerator(
-        base_url="https://llm.example.test/v1",
+        base_url=base_url,
         api_key=SecretStr(_API_KEY),
         model="test-model",
         timeout_seconds=5,
@@ -80,12 +88,14 @@ def _make_generator(
 async def _open_generator(
     handler: Callable[[httpx.Request], Awaitable[httpx.Response]],
     *,
+    base_url: str = "https://llm.example.test/v1",
     max_retries: int = 2,
     max_cards: int = 10,
     sleep: RecordingSleep | None = None,
 ) -> AsyncIterator[OpenAICompatibleCardGenerator]:
     generator = _make_generator(
         handler,
+        base_url=base_url,
         max_retries=max_retries,
         max_cards=max_cards,
         sleep=sleep,
@@ -179,6 +189,54 @@ async def test_llm_generator_repairs_and_recovers() -> None:
 
     assert len(result.cards) == 1
     assert responses == []
+
+
+@pytest.mark.asyncio
+async def test_llm_generator_repairs_source_quote_not_in_source_text() -> None:
+    responses = [_json_completion(_fake_quote_payload()), _json_completion()]
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return responses.pop(0)
+
+    async with _open_generator(handler) as generator:
+        result = await generator.generate(GenerateCardsRequest(source_text=_SOURCE_TEXT))
+
+    assert len(requests) == 2
+    assert len(result.cards) == 1
+    assert result.cards[0].source_quote == "FSRS 是一种间隔重复算法。"
+
+
+@pytest.mark.asyncio
+async def test_llm_generator_rejects_persistent_fake_source_quote() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _json_completion(_fake_quote_payload())
+
+    async with _open_generator(handler) as generator:
+        with pytest.raises(CardGenerationValidationError) as exc_info:
+            await generator.generate(GenerateCardsRequest(source_text=_SOURCE_TEXT))
+
+    assert len(requests) == 2
+    assert _FAKE_QUOTE not in str(exc_info.value)
+    assert _SOURCE_TEXT not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_llm_generator_normalizes_trailing_slash_in_base_url() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _json_completion()
+
+    async with _open_generator(handler, base_url="https://llm.example.test/v1/") as generator:
+        await generator.generate(GenerateCardsRequest(source_text=_SOURCE_TEXT))
+
+    assert str(requests[0].url) == "https://llm.example.test/v1/chat/completions"
 
 
 @pytest.mark.asyncio

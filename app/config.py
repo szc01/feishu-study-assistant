@@ -2,9 +2,33 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Any, Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_LLM_BASE_URL_ERROR = (
+    "LLM_BASE_URL 必须是合法的 HTTP(S) URL，且不能包含认证信息、查询参数或片段"
+)
+
+
+def _validate_llm_base_url(value: str) -> str:
+    if any(character.isspace() for character in value):
+        raise ValueError(_LLM_BASE_URL_ERROR)
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError:
+        raise ValueError(_LLM_BASE_URL_ERROR) from None
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(_LLM_BASE_URL_ERROR)
+    if not parsed.netloc or parsed.hostname is None:
+        raise ValueError(_LLM_BASE_URL_ERROR)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(_LLM_BASE_URL_ERROR)
+    if "?" in value or "#" in value:
+        raise ValueError(_LLM_BASE_URL_ERROR)
+    return value
 
 
 class Settings(BaseSettings):
@@ -42,6 +66,13 @@ class Settings(BaseSettings):
             stripped = value.strip()
             return stripped or None
         return value
+
+    @field_validator("llm_base_url", mode="after")
+    @classmethod
+    def _llm_base_url_must_be_http(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_llm_base_url(value)
 
     @field_validator("llm_api_key", mode="before")
     @classmethod
