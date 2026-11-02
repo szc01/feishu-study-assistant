@@ -259,6 +259,57 @@ def test_all_ratings_write_valid_review_log(
     assert result.fsrs_state.last_review == _NOW
 
 
+@pytest.mark.parametrize("rating", [True, False, 0, 5, -1, "1", "GOOD", 1.0])
+def test_review_rejects_invalid_rating_without_writes(
+    session: Session,
+    service: ReviewService,
+    rating: object,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    stored_payload = dict(card.fsrs or {})
+    stored_due = card.due_at
+    stored_updated_at = card.updated_at
+
+    with pytest.raises(FsrsSchedulingError):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=user.id,
+            rating=rating,
+            reviewed_at=_NOW,
+        )
+
+    assert _review_logs(session) == []
+    assert card.fsrs == stored_payload
+    assert card.due_at == stored_due
+    assert card.updated_at == stored_updated_at
+
+
+@pytest.mark.parametrize("rating", [1, 2, 3, 4])
+def test_review_accepts_integer_ratings(
+    session: Session,
+    service: ReviewService,
+    rating: int,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+
+    result = service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=rating,
+        reviewed_at=_NOW,
+    )
+
+    log = _review_logs(session)[0]
+    assert result.rating is ReviewRating(rating)
+    assert log.rating == rating
+
+
 def test_review_log_due_before_equals_previous_due(
     session: Session,
     service: ReviewService,

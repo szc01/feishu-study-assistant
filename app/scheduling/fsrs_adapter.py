@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from app.domain.types import ReviewRating
 from app.scheduling.errors import FsrsSchedulingError, InvalidFsrsStateError
+from app.scheduling.rating import normalize_review_rating
 from app.scheduling.schemas import FsrsCardState, FsrsReviewOutcome
 
 _RATING_MAP: dict[ReviewRating, Rating] = {
@@ -70,10 +71,7 @@ class FsrsAdapter:
         reviewed_at: datetime,
     ) -> FsrsReviewOutcome:
         reviewed_at_utc = normalize_utc(reviewed_at)
-        try:
-            domain_rating = ReviewRating(rating)
-        except (TypeError, ValueError):
-            raise FsrsSchedulingError("评分必须在 1 到 4 之间") from None
+        domain_rating = normalize_review_rating(rating)
         try:
             new_card, review_log = self._scheduler.review_card(
                 _card_from_state(card_state),

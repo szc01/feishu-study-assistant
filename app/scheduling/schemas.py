@@ -1,24 +1,72 @@
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Self
 
 from fsrs import State
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from app.domain.types import CardStatus, ReviewRating
+from app.scheduling.rating import normalize_review_rating
 
 
 class FsrsCardState(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    card_id: int = Field(ge=0)
+    card_id: StrictInt = Field(ge=0)
     state: State
-    step: int | None = Field(default=None, ge=0)
+    step: StrictInt | None = Field(default=None, ge=0)
     stability: float | None = None
     difficulty: float | None = None
     due: datetime
     last_review: datetime | None = None
+
+    @field_validator("state", mode="before")
+    @classmethod
+    def _parse_state(cls, value: object) -> State:
+        if isinstance(value, State):
+            return value
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("FSRS 状态值无效")
+        try:
+            return State(value)
+        except ValueError:
+            raise ValueError("FSRS 状态值无效") from None
+
+    @field_validator("stability", "difficulty", mode="before")
+    @classmethod
+    def _validate_number(cls, value: object, info: ValidationInfo) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("FSRS 数值无效")
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("FSRS 数值无效")
+        if info.field_name == "stability":
+            if number <= 0:
+                raise ValueError("FSRS stability 必须大于 0")
+        elif not 1 <= number <= 10:
+            raise ValueError("FSRS difficulty 必须在 1 到 10 之间")
+        return number
+
+    @field_validator("due", "last_review", mode="before")
+    @classmethod
+    def _validate_time_input(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (str, datetime)):
+            raise ValueError("FSRS 时间格式无效")
+        return value
 
     @field_validator("due", "last_review")
     @classmethod
@@ -41,6 +89,8 @@ class FsrsCardState(BaseModel):
             self.step is None or self.stability is None or self.difficulty is None
         ):
             raise ValueError("FSRS Relearning 状态字段不完整")
+        if self.last_review is not None and self.due < self.last_review:
+            raise ValueError("FSRS due 不得早于 last_review")
         return self
 
 
@@ -50,7 +100,12 @@ class FsrsReviewOutcome(BaseModel):
     state: FsrsCardState
     reviewed_at: datetime
     rating: ReviewRating
-    fsrs_rating: int = Field(ge=1, le=4)
+    fsrs_rating: StrictInt = Field(ge=1, le=4)
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def _normalize_rating(cls, value: object) -> ReviewRating:
+        return normalize_review_rating(value)
 
     @field_validator("reviewed_at")
     @classmethod
@@ -58,6 +113,12 @@ class FsrsReviewOutcome(BaseModel):
         if value.tzinfo is None or value.utcoffset() != timedelta(0):
             raise ValueError("reviewed_at 必须是 UTC")
         return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def _validate_fsrs_rating(self) -> Self:
+        if self.fsrs_rating != int(self.rating):
+            raise ValueError("FSRS 评分与领域评分不一致")
+        return self
 
 
 class ActivationResult(BaseModel):

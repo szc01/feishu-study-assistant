@@ -11,10 +11,10 @@ from app.scheduling.errors import (
     CardNotDueError,
     CardNotFoundError,
     CardNotReviewableError,
-    FsrsSchedulingError,
     InvalidFsrsStateError,
 )
 from app.scheduling.fsrs_adapter import FsrsAdapter, normalize_utc
+from app.scheduling.rating import normalize_review_rating
 from app.scheduling.schemas import ActivationResult, DueCard, FsrsCardState, ReviewResult
 
 _MAX_DUE_LIMIT = 50
@@ -68,10 +68,7 @@ class ReviewService:
         reviewed_at: datetime | None = None,
     ) -> ReviewResult:
         review_time = utc_now() if reviewed_at is None else normalize_utc(reviewed_at)
-        try:
-            rating_value = ReviewRating(rating)
-        except (TypeError, ValueError):
-            raise FsrsSchedulingError("评分必须在 1 到 4 之间") from None
+        rating_value = normalize_review_rating(rating)
 
         card = self._get_card(session, card_id=card_id, user_id=user_id)
         if card.status != CardStatus.ACTIVE:

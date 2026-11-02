@@ -67,6 +67,20 @@ def test_review_rating_mapping(adapter: FsrsAdapter, rating: ReviewRating) -> No
     assert outcome.fsrs_rating == int(rating)
 
 
+@pytest.mark.parametrize("rating", [True, False, 0, 5, -1, "1", "GOOD", 1.0])
+def test_review_rejects_invalid_ratings(adapter: FsrsAdapter, rating: object) -> None:
+    with pytest.raises(FsrsSchedulingError):
+        adapter.review(_new_state(adapter), rating, _NOW)
+
+
+@pytest.mark.parametrize("rating", [1, 2, 3, 4])
+def test_review_accepts_integer_ratings(adapter: FsrsAdapter, rating: int) -> None:
+    outcome = adapter.review(_new_state(adapter), rating, _NOW)
+
+    assert outcome.rating is ReviewRating(rating)
+    assert outcome.fsrs_rating == rating
+
+
 @pytest.mark.parametrize("rating", [ReviewRating.GOOD, ReviewRating.EASY])
 def test_good_and_easy_schedule_later_than_review(
     adapter: FsrsAdapter,
