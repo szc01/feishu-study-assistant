@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal, Self
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,11 +13,19 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        hide_input_in_errors=True,
     )
 
     app_env: Literal["development", "test", "production"] = "development"
     database_url: str = Field(min_length=1, description="SQLAlchemy 数据库连接字符串")
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    card_generator_provider: Literal["mock", "llm"] = "mock"
+    llm_base_url: str | None = None
+    llm_api_key: SecretStr | None = Field(default=None, repr=False)
+    llm_model: str | None = None
+    llm_timeout_seconds: float = Field(default=30.0, ge=1, le=120)
+    llm_max_retries: int = Field(default=2, ge=0, le=3)
+    llm_max_cards: int = Field(default=10, ge=1, le=10)
 
     @field_validator("database_url")
     @classmethod
@@ -26,6 +34,42 @@ class Settings(BaseSettings):
         if not value:
             raise ValueError("DATABASE_URL 不能为空")
         return value
+
+    @field_validator("llm_base_url", "llm_model", mode="before")
+    @classmethod
+    def _blank_optional_text_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("llm_api_key", mode="before")
+    @classmethod
+    def _normalize_llm_api_key(cls, value: Any) -> Any:
+        if isinstance(value, SecretStr):
+            secret = value.get_secret_value().strip()
+            return SecretStr(secret) if secret else None
+        if isinstance(value, str):
+            secret = value.strip()
+            return SecretStr(secret) if secret else None
+        return value
+
+    @model_validator(mode="after")
+    def _require_llm_configuration(self) -> Self:
+        if self.card_generator_provider != "llm":
+            return self
+        missing = [
+            name
+            for name, value in (
+                ("LLM_BASE_URL", self.llm_base_url),
+                ("LLM_API_KEY", self.llm_api_key),
+                ("LLM_MODEL", self.llm_model),
+            )
+            if value is None
+        ]
+        if missing:
+            raise ValueError(f"provider=llm 时必须配置：{', '.join(missing)}")
+        return self
 
 
 @lru_cache(maxsize=1)
