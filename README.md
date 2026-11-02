@@ -1,6 +1,6 @@
 # 飞书学习助手
 
-当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成与 PR3 FSRS 复习排期：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器，以及卡片激活、复习评分、复习记录写入和到期队列。飞书接入、提醒调度与复习会话 UI 尚未实现。
+当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期与 PR4 飞书机器人基础能力：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、用户落库、事件幂等、基础命令和帮助卡片。提醒调度、AI 卡片确认、复习会话状态机与群聊 @机器人尚未实现。
 
 ## 环境要求
 
@@ -44,8 +44,13 @@ cp .env.example .env
 | `LLM_TIMEOUT_SECONDS` | 否 | `30` | 单次请求超时秒数，范围 1–120 |
 | `LLM_MAX_RETRIES` | 否 | `2` | 可重试错误的最大重试次数，范围 0–3 |
 | `LLM_MAX_CARDS` | 否 | `10` | 单次生成卡片上限，范围 1–10 |
+| `FEISHU_ENABLED` | 否 | `false` | 是否启用飞书机器人 worker |
+| `FEISHU_APP_ID` | `FEISHU_ENABLED=true` 时必填 | 无 | 飞书自建应用 App ID |
+| `FEISHU_APP_SECRET` | `FEISHU_ENABLED=true` 时必填 | 无 | 飞书自建应用 App Secret，使用 SecretStr 管理 |
 
 缺少 `DATABASE_URL` 时应用拒绝启动。`CARD_GENERATOR_PROVIDER=mock` 无需任何 LLM 配置；切换为 `llm` 时必须同时提供 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL`，否则应用拒绝启动。非空的 `LLM_BASE_URL` 必须是合法的 HTTP/HTTPS URL；包含认证信息、查询参数或片段的地址会被拒绝，应用无法启动。`LLM_API_KEY` 不会出现在 Settings 的 repr 或日志中。
+
+飞书配置默认关闭，关闭时不配置 App ID 和 App Secret 也能正常启动 FastAPI。设置 `FEISHU_ENABLED=true` 后必须同时提供 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET`，空字符串会归一化为未配置并导致启动校验失败。`FEISHU_APP_SECRET` 使用 `SecretStr`，不会出现在 Settings 的 repr、日志或校验异常中。
 
 ## 数据库与迁移
 
@@ -125,6 +130,60 @@ FSRS 内部 `card_id` 由卡片 UUID 确定性转换（`UUID(card_uuid).int`）�
 
 `reviewed_at` 缺省使用当前 UTC 时间；naive 时间被拒绝，带非 UTC 时区的时间会先转换为 UTC。PR3 不实现飞书消息、提醒发送、复习会话状态机、卡片确认 UI 或任何新公开路由，这些属于 PR4/PR5。
 
+## 飞书机器人（PR4）
+
+PR4 使用飞书官方 Python SDK `lark-oapi==1.7.5` 的长连接模式接收 `im.message.receive_v1` 事件，只处理私聊（`p2p`）中的文本消息。SDK 接口核对结果见 [`docs/feishu-sdk-spike.md`](docs/feishu-sdk-spike.md)。
+
+### 飞书应用配置
+
+1. 在飞书开放平台创建企业自建应用。
+2. 在应用能力中开启机器人。
+3. 在事件订阅中选择长连接模式，并订阅 `im.message.receive_v1`。
+4. 在权限管理中开通接收消息、以应用身份发送消息等所需权限。权限名称和审核要求在飞书控制台中查看，以控制台为准。
+5. 发布应用版本，并确保目标用户可用。
+6. 将 App ID 和 App Secret 写入运行环境的 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`，不要提交到 Git。
+
+长连接由 worker 进程主动连接飞书，无需公网 HTTP 回调地址，也无需自行实现签名或解密。
+
+### 启动方式
+
+FastAPI 与飞书 worker 必须是两个独立进程：
+
+```bash
+# 进程 1：HTTP 服务
+uvicorn app.main:app --workers 1 --host 0.0.0.0 --port 8000
+
+# 进程 2：飞书长连接 worker
+python -m app.channels.feishu.worker
+```
+
+- 飞书 worker 不启动 Uvicorn、APScheduler 或任何 HTTP 路由。
+- 同一个飞书应用只能运行一个 worker 进程，多进程会重复消费事件和重复回复。
+- `FEISHU_ENABLED=false` 时 worker 会记录明确错误并以非零状态退出，不会建立长连接。
+- worker 收到 `KeyboardInterrupt` 时记录日志并释放数据库连接；lark-oapi 1.7.5 没有公开的停止长连接 API，连接随进程退出由操作系统回收。
+- 数据库迁移仍需在启动前显式执行 `alembic upgrade head`。
+
+### 命令与消息
+
+当前只支持私聊文本消息：
+
+| 输入 | 回复 |
+| --- | --- |
+| `/ping` 或 `\ping` | 文本 `pong` |
+| `/help` 或 `\help` | 帮助卡片 |
+
+命令会去除首尾空白且大小写不敏感。其他文本返回固定简短帮助，不回显用户原文，也不包含用户输入的命令内容。群聊消息直接忽略；群聊 @机器人和按钮交互留到 PR5。
+
+帮助卡片只包含标题、说明和纯文本元素，不包含按钮或回调数据，因此 PR4 不实现 `card.action.trigger`。
+
+### 幂等与失败处理
+
+每条事件先通过 `processed_events.event_id` 唯一约束领取（claim）：领取成功才继续处理用户落库和命令回复，重复事件直接忽略。处理或发送失败时会删除该事件记录并重新抛出异常，使同一条事件可以再次尝试。
+
+已知风险：claim 成功后、处理完成前如果进程崩溃，该事件不会自动重试，因为当前表只记录事件 ID。PR5 将引入状态、租约或 outbox 来覆盖这个窗口。当前实现也不会在发送失败时无限重试，避免形成重复消息风暴。
+
+用户以 `channel=feishu`、`open_id` 作为外部 ID 落库；同一用户再次发消息会更新其 `chat_id`。消息正文、open_id 和 App Secret 不写入应用日志；worker 只记录启动、关闭、事件 ID、处理结果和错误类型。
+
 ## 启动
 
 ```bash
@@ -140,7 +199,7 @@ curl http://127.0.0.1:8000/healthz
 
 健康检查会验证数据库连通性、`alembic_version` 是否存在，以及当前 revision 是否等于代码中的 Alembic head。数据库不可用、未迁移或 revision 过期时返回 HTTP 503，错误信息不包含数据库路径、连接字符串或内部异常文本；请先执行 `alembic upgrade head`。
 
-必须只启动一个 Uvicorn worker。后续飞书长连接和定时任务都要求常驻单进程，多 worker 会导致重复消费事件和重复发送提醒；本项目不支持部署到无状态按需运行的 Serverless 平台。
+必须只启动一个 Uvicorn worker。飞书长连接运行在独立的 worker 进程中，且同一应用只能运行一个 worker；多进程会导致重复消费事件和重复回复。后续定时任务同样要求常驻单进程，本项目不支持部署到无状态按需运行的 Serverless 平台。
 
 ## 测试与代码质量
 
@@ -151,7 +210,7 @@ ruff check .
 mypy app
 ```
 
-测试全部使用 `pytest` 临时目录中的 SQLite 数据库，不读取或修改 `data/study.db`，也不访问真实飞书、模型或用户数据；LLM 适配器测试使用 `httpx.MockTransport` 和注入的 sleep，不会发出真实网络请求；临时数据库文件在测试结束后清理。
+测试全部使用 `pytest` 临时目录中的 SQLite 数据库，不读取或修改 `data/study.db`，也不访问真实飞书、模型或用户数据；LLM 适配器测试使用 `httpx.MockTransport` 和注入的 sleep，不会发出真实网络请求。飞书测试使用普通 dict 或离线构造的 SDK 事件对象，client 与 worker 通过 fake transport / fake runtime 注入，不启动真实长连接，也不访问飞书 API。临时数据库文件在测试结束后清理。
 
 ## 构建
 
@@ -167,15 +226,18 @@ python -m build
 app/
   ai/                CardGenerator 协议、Mock、OpenAI-compatible 适配器与工厂
   api/health.py      健康检查路由
+  channels/          渠道 DTO、飞书事件解析、命令、卡片、client、handler 与 worker
   config.py          Pydantic Settings
   db/                引擎、Session、ORM 模型、UTC 时间类型
   domain/cards.py    卡片草稿领域模型与校验
   domain/types.py    领域枚举、UUID 与 UTC 辅助函数
+  repositories/      用户 upsert 与事件幂等仓储
   scheduling/        FSRS 适配器、状态 DTO、类型化异常
   services/          复习激活、评分与到期队列服务
   factory.py         FastAPI 应用工厂
   main.py            Uvicorn 入口
 alembic/             Alembic 配置与迁移
+docs/                SDK 核对与设计记录
 tests/               测试
 ```
 
@@ -195,4 +257,4 @@ tests/               测试
 
 ## 后续阶段
 
-当前仍不包含飞书长连接、提醒发送、复习会话状态机、管理页面或部署脚本。PR3 已提供卡片激活、FSRS 评分排期、复习记录持久化与到期队列服务，但尚未接入任何消息渠道或 HTTP 路由；飞书接入、提醒调度与交互流程将在 PR4/PR5 中实现。
+PR4 已提供飞书私聊文本消息接收、用户落库、事件幂等、`/ping`、`/help`、纯文本回复和帮助卡片，但尚未接入 AI 卡片确认与 FSRS 业务流程。群聊 @机器人、交互卡片按钮、复习会话状态机、提醒调度、管理页面和部署脚本将在 PR5 及后续阶段实现。

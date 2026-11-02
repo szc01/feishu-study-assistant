@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=30.0, ge=1, le=120)
     llm_max_retries: int = Field(default=2, ge=0, le=3)
     llm_max_cards: int = Field(default=10, ge=1, le=10)
+    feishu_enabled: bool = False
+    feishu_app_id: str | None = None
+    feishu_app_secret: SecretStr | None = Field(default=None, repr=False)
 
     @field_validator("database_url")
     @classmethod
@@ -59,7 +62,7 @@ class Settings(BaseSettings):
             raise ValueError("DATABASE_URL 不能为空")
         return value
 
-    @field_validator("llm_base_url", "llm_model", mode="before")
+    @field_validator("llm_base_url", "llm_model", "feishu_app_id", mode="before")
     @classmethod
     def _blank_optional_text_to_none(cls, value: Any) -> Any:
         if isinstance(value, str):
@@ -74,9 +77,9 @@ class Settings(BaseSettings):
             return None
         return _validate_llm_base_url(value)
 
-    @field_validator("llm_api_key", mode="before")
+    @field_validator("llm_api_key", "feishu_app_secret", mode="before")
     @classmethod
-    def _normalize_llm_api_key(cls, value: Any) -> Any:
+    def _normalize_secret(cls, value: Any) -> Any:
         if isinstance(value, SecretStr):
             secret = value.get_secret_value().strip()
             return SecretStr(secret) if secret else None
@@ -100,6 +103,22 @@ class Settings(BaseSettings):
         ]
         if missing:
             raise ValueError(f"provider=llm 时必须配置：{', '.join(missing)}")
+        return self
+
+    @model_validator(mode="after")
+    def _require_feishu_configuration(self) -> Self:
+        if not self.feishu_enabled:
+            return self
+        missing = [
+            name
+            for name, value in (
+                ("FEISHU_APP_ID", self.feishu_app_id),
+                ("FEISHU_APP_SECRET", self.feishu_app_secret),
+            )
+            if value is None
+        ]
+        if missing:
+            raise ValueError(f"FEISHU_ENABLED=true 时必须配置：{', '.join(missing)}")
         return self
 
 

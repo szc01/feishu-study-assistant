@@ -1,0 +1,356 @@
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
+from lark_oapi.core.enum import LogLevel
+
+from app.channels.feishu.errors import FeishuWorkerError
+from app.channels.feishu.handler import FeishuMessageHandler
+from app.channels.feishu.worker import (
+    LarkLongConnectionRuntime,
+    create_long_connection_runtime,
+    dispatch_message_event,
+    main,
+)
+from app.config import Settings
+from app.db.engine import create_engine_from_url
+from app.db.session import Database
+
+
+def _settings(**overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "database_url": "sqlite:///worker-test.db",
+        "feishu_enabled": True,
+        "feishu_app_id": "cli_test",
+        "feishu_app_secret": "worker-secret",
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
+
+
+def _payload(
+    *,
+    event_id: str = "evt-1",
+    text: str = "/ping",
+    chat_type: str = "p2p",
+    message_type: str = "text",
+    sender_type: str = "user",
+) -> dict[str, Any]:
+    return {
+        "header": {
+            "event_id": event_id,
+            "event_type": "im.message.receive_v1",
+        },
+        "event": {
+            "sender": {
+                "sender_id": {"open_id": "ou_1"},
+                "sender_type": sender_type,
+            },
+            "message": {
+                "message_id": "om_1",
+                "chat_id": "oc_1",
+                "chat_type": chat_type,
+                "message_type": message_type,
+                "content": json.dumps({"text": text}),
+            },
+        },
+    }
+
+
+@dataclass
+class FakeRuntime:
+    error: BaseException | None = None
+    started: int = 0
+    closed: int = 0
+
+    def start(self) -> None:
+        self.started += 1
+        if self.error is not None:
+            raise self.error
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+@dataclass
+class FakeHandler:
+    error: Exception | None = None
+    messages: list[Any] = field(default_factory=list)
+
+    def handle(self, message: Any) -> None:
+        self.messages.append(message)
+        if self.error is not None:
+            raise self.error
+
+
+class DummySender:
+    def reply_text(self, message_id: str, text: str) -> None:
+        pass
+
+    def send_text(self, chat_id: str, text: str) -> None:
+        pass
+
+    def reply_card(self, message_id: str, card: dict[str, Any]) -> None:
+        pass
+
+    def send_card(self, chat_id: str, card: dict[str, Any]) -> None:
+        pass
+
+
+def test_main_rejects_disabled_feishu() -> None:
+    settings = _settings(feishu_enabled=False)
+    runtime = FakeRuntime()
+
+    with pytest.raises(FeishuWorkerError, match="FEISHU_ENABLED=false"):
+        main(settings, runtime_factory=lambda handler, resolved: runtime)
+
+    assert runtime.started == 0
+    assert runtime.closed == 0
+
+
+def test_main_constructs_handler_and_closes_runtime(
+    migrated_database: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    runtime = FakeRuntime()
+    captured: dict[str, Any] = {}
+    disposed: list[bool] = []
+    original_dispose = Database.dispose
+
+    def recording_dispose(database: Database) -> None:
+        disposed.append(True)
+        original_dispose(database)
+
+    monkeypatch.setattr(Database, "dispose", recording_dispose)
+
+    def runtime_factory(
+        handler: FeishuMessageHandler,
+        resolved: Settings,
+    ) -> FakeRuntime:
+        captured["handler"] = handler
+        captured["settings"] = resolved
+        return runtime
+
+    with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
+        main(settings, runtime_factory=runtime_factory)
+
+    assert isinstance(captured["handler"], FeishuMessageHandler)
+    assert captured["settings"] is settings
+    assert runtime.started == 1
+    assert runtime.closed == 1
+    assert disposed == [True]
+    assert "飞书 worker 启动" in caplog.text
+    assert "飞书 worker 已关闭" in caplog.text
+    assert "worker-secret" not in caplog.text
+
+
+def test_main_closes_runtime_after_keyboard_interrupt(
+    migrated_database: tuple[str, Any],
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    runtime = FakeRuntime(error=KeyboardInterrupt())
+
+    main(settings, runtime_factory=lambda handler, resolved: runtime)
+
+    assert runtime.started == 1
+    assert runtime.closed == 1
+
+
+def test_main_closes_runtime_when_start_fails(
+    migrated_database: tuple[str, Any],
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    runtime = FakeRuntime(error=RuntimeError("sdk failure"))
+
+    with pytest.raises(RuntimeError, match="sdk failure"):
+        main(settings, runtime_factory=lambda handler, resolved: runtime)
+
+    assert runtime.closed == 1
+
+
+def test_main_rejects_missing_credentials_without_starting_runtime() -> None:
+    settings = _settings()
+    settings.feishu_app_secret = None
+    runtime = FakeRuntime()
+
+    with pytest.raises(FeishuWorkerError, match="配置不完整"):
+        main(settings, runtime_factory=lambda handler, resolved: runtime)
+
+    assert runtime.started == 0
+
+
+def test_create_long_connection_runtime_builds_ws_client(
+    migrated_database: tuple[str, Any],
+) -> None:
+    database_url, _ = migrated_database
+    database = Database(create_engine_from_url(database_url))
+    handler = FeishuMessageHandler(database=database, sender=DummySender())
+    settings = _settings()
+    captured: dict[str, Any] = {}
+
+    class FakeWsClient:
+        def __init__(self) -> None:
+            self.started = False
+
+        def start(self) -> None:
+            self.started = True
+
+    def ws_factory(**kwargs: Any) -> FakeWsClient:
+        captured.update(kwargs)
+        return FakeWsClient()
+
+    runtime = create_long_connection_runtime(
+        handler,
+        settings,
+        ws_client_factory=ws_factory,
+    )
+
+    assert isinstance(runtime, LarkLongConnectionRuntime)
+    assert captured["app_id"] == "cli_test"
+    assert captured["app_secret"] == "worker-secret"
+    assert captured["event_handler"] is not None
+    assert captured["log_level"] == LogLevel.WARNING
+    runtime.start()
+    runtime.close()
+    database.dispose()
+
+
+def test_create_long_connection_runtime_requires_credentials(
+    migrated_database: tuple[str, Any],
+) -> None:
+    database_url, _ = migrated_database
+    database = Database(create_engine_from_url(database_url))
+    handler = FeishuMessageHandler(database=database, sender=DummySender())
+    settings = _settings()
+    settings.feishu_app_id = None
+
+    with pytest.raises(FeishuWorkerError, match="配置不完整"):
+        create_long_connection_runtime(handler, settings)
+
+    database.dispose()
+
+
+def test_dispatch_parses_and_handles_supported_event() -> None:
+    handler = FakeHandler()
+
+    dispatch_message_event(_payload(), handler)
+
+    assert len(handler.messages) == 1
+    assert handler.messages[0].event_id == "evt-1"
+    assert handler.messages[0].text == "/ping"
+
+
+def test_dispatch_handles_sdk_event_object() -> None:
+    handler = FakeHandler()
+
+    dispatch_message_event(P2ImMessageReceiveV1(_payload()), handler)
+
+    assert len(handler.messages) == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _payload(chat_type="group"),
+        _payload(message_type="image"),
+        _payload(sender_type="app"),
+    ],
+)
+def test_dispatch_ignores_unsupported_events(payload: dict[str, Any]) -> None:
+    handler = FakeHandler()
+
+    dispatch_message_event(payload, handler)
+
+    assert handler.messages == []
+
+
+def test_dispatch_logs_parse_error_without_crashing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    payload = _payload(event_id="evt-bad", text="SECRET-BODY")
+    payload["event"]["message"]["content"] = "not-json"
+    handler = FakeHandler()
+
+    with caplog.at_level(logging.WARNING, logger="app.channels.feishu.worker"):
+        dispatch_message_event(payload, handler)
+
+    assert handler.messages == []
+    assert "evt-bad" in caplog.text
+    assert "FeishuEventParseError" in caplog.text
+    assert "SECRET-BODY" not in caplog.text
+
+
+def test_dispatch_contains_unexpected_parse_exception(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.channels.feishu import worker
+
+    def broken_parse(payload: object) -> Any:
+        raise RuntimeError("parser detail must not leak")
+
+    monkeypatch.setattr(worker, "parse_message_receive_event", broken_parse)
+    handler = FakeHandler()
+
+    with caplog.at_level(logging.WARNING, logger="app.channels.feishu.worker"):
+        worker.dispatch_message_event(_payload(event_id="evt-broken"), handler)
+
+    assert handler.messages == []
+    assert "evt-broken" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "parser detail must not leak" not in caplog.text
+
+
+def test_dispatch_logs_error_type_without_message_body(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    handler = FakeHandler(error=RuntimeError("secret exception detail"))
+
+    with caplog.at_level(logging.ERROR, logger="app.channels.feishu.worker"):
+        dispatch_message_event(_payload(text="TOP-SECRET-BODY"), handler)
+
+    assert "evt-1" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "TOP-SECRET-BODY" not in caplog.text
+    assert "secret exception detail" not in caplog.text
+
+
+def test_dispatch_logs_successful_event_id(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    handler = FakeHandler()
+
+    with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
+        dispatch_message_event(_payload(), handler)
+
+    assert "evt-1" in caplog.text
+    assert "/ping" not in caplog.text
+
+
+def test_run_returns_exit_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.channels.feishu import worker
+
+    monkeypatch.setattr(worker, "main", lambda: None)
+    assert worker._run() == 0
+
+    def raise_worker_error() -> None:
+        raise FeishuWorkerError("未启用")
+
+    monkeypatch.setattr(worker, "main", raise_worker_error)
+    assert worker._run() == 1
+
+    def raise_interrupt() -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker, "main", raise_interrupt)
+    assert worker._run() == 130

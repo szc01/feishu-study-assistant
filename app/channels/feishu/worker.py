@@ -1,0 +1,164 @@
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from typing import Any, Protocol
+
+from lark_oapi.core.enum import LogLevel
+from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
+from lark_oapi.ws import Client as LarkWsClient
+
+from app.channels.feishu.client import create_feishu_client
+from app.channels.feishu.errors import FeishuEventParseError, FeishuWorkerError
+from app.channels.feishu.events import extract_event_id, parse_message_receive_event
+from app.channels.feishu.handler import FeishuMessageHandler
+from app.config import Settings, get_settings
+from app.db.engine import create_engine_from_url
+from app.db.session import Database
+from app.logging import configure_logging
+
+logger = logging.getLogger("app.channels.feishu.worker")
+
+
+class FeishuRuntime(Protocol):
+    def start(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class WsClient(Protocol):
+    def start(self) -> None: ...
+
+
+class LarkLongConnectionRuntime:
+    def __init__(self, ws_client: WsClient) -> None:
+        self._ws_client = ws_client
+
+    def start(self) -> None:
+        self._ws_client.start()
+
+    def close(self) -> None:
+        """lark-oapi 1.7.5 未提供公开的停止或关闭长连接 API。"""
+
+
+RuntimeFactory = Callable[[FeishuMessageHandler, Settings], FeishuRuntime]
+WsClientFactory = Callable[..., WsClient]
+
+
+def dispatch_message_event(payload: object, handler: FeishuMessageHandler) -> None:
+    try:
+        message = parse_message_receive_event(payload)
+    except FeishuEventParseError:
+        logger.warning(
+            "飞书事件解析失败 event_id=%s error_type=FeishuEventParseError",
+            extract_event_id(payload),
+        )
+        return
+    except Exception as exc:
+        logger.warning(
+            "飞书事件解析失败 event_id=%s error_type=%s",
+            extract_event_id(payload),
+            type(exc).__name__,
+        )
+        return
+
+    if message is None:
+        return
+
+    try:
+        handler.handle(message)
+    except Exception as exc:
+        logger.error(
+            "飞书事件处理失败 event_id=%s error_type=%s",
+            message.event_id,
+            type(exc).__name__,
+        )
+        return
+    logger.info("飞书事件处理完成 event_id=%s", message.event_id)
+
+
+def build_event_dispatcher(handler: FeishuMessageHandler) -> Any:
+    def on_message(payload: object) -> None:
+        dispatch_message_event(payload, handler)
+
+    return (
+        EventDispatcherHandler.builder("", "")
+        .register_p2_im_message_receive_v1(on_message)
+        .build()
+    )
+
+
+def create_long_connection_runtime(
+    handler: FeishuMessageHandler,
+    settings: Settings,
+    *,
+    ws_client_factory: WsClientFactory | None = None,
+) -> FeishuRuntime:
+    app_id = settings.feishu_app_id
+    app_secret = settings.feishu_app_secret
+    if app_id is None or app_secret is None:
+        raise FeishuWorkerError("飞书配置不完整")
+
+    dispatcher = build_event_dispatcher(handler)
+    factory = ws_client_factory or LarkWsClient
+    ws_client = factory(
+        app_id=app_id,
+        app_secret=app_secret.get_secret_value(),
+        event_handler=dispatcher,
+        log_level=LogLevel.WARNING,
+    )
+    return LarkLongConnectionRuntime(ws_client)
+
+
+def main(
+    settings: Settings | None = None,
+    *,
+    runtime_factory: RuntimeFactory | None = None,
+) -> None:
+    resolved_settings = settings or get_settings()
+    configure_logging(resolved_settings.log_level)
+    if not resolved_settings.feishu_enabled:
+        raise FeishuWorkerError("飞书机器人未启用（FEISHU_ENABLED=false）")
+
+    app_id = resolved_settings.feishu_app_id
+    app_secret = resolved_settings.feishu_app_secret
+    if app_id is None or app_secret is None:
+        raise FeishuWorkerError("飞书配置不完整")
+
+    database = Database(create_engine_from_url(resolved_settings.database_url))
+    runtime: FeishuRuntime | None = None
+    try:
+        sender = create_feishu_client(
+            app_id=app_id,
+            app_secret=app_secret.get_secret_value(),
+        )
+        handler = FeishuMessageHandler(database=database, sender=sender)
+        factory = runtime_factory or create_long_connection_runtime
+        runtime = factory(handler, resolved_settings)
+        logger.info("飞书 worker 启动")
+        try:
+            runtime.start()
+        except KeyboardInterrupt:
+            logger.info("飞书 worker 收到中断信号，准备关闭")
+    finally:
+        try:
+            if runtime is not None:
+                runtime.close()
+        finally:
+            database.dispose()
+    logger.info("飞书 worker 已关闭")
+
+
+def _run() -> int:
+    try:
+        main()
+    except FeishuWorkerError as exc:
+        logger.error("飞书 worker 启动失败：%s", exc)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run())
