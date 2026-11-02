@@ -1,20 +1,32 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, String, inspect, select, text
+from sqlalchemy import Engine, String, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.base import Base
 from app.db.engine import create_engine_from_url
-from app.db.models import Card, ReviewLog, ReviewSession, Source, User
-from app.domain.types import ReviewRating, ReviewSessionStatus
+from app.db.models import (
+    Card,
+    Reminder,
+    ReviewLog,
+    ReviewSession,
+    Source,
+    User,
+)
+from app.domain.types import (
+    ReviewRating,
+    ReviewSessionStatus,
+    ReviewStep,
+    SourceStatus,
+)
 
 
 @pytest.fixture
@@ -46,9 +58,27 @@ def _add_card(session: Session, user: User, source: Source) -> Card:
     return card
 
 
-def test_initial_migration_creates_expected_schema(
+def _database_state(database_url: str) -> tuple[str | None, dict[str, int]]:
+    tables = ("users", "sources", "cards", "review_logs", "review_sessions", "reminders")
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.connect() as connection:
+            revision = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one_or_none()
+            counts = {
+                table: connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one()
+                for table in tables
+            }
+    finally:
+        engine.dispose()
+    return revision, counts
+
+
+def test_head_migration_creates_expected_schema(
     migrated_database: tuple[str, Path],
     database_engine: Engine,
+    alembic_head: str,
 ) -> None:
     _, database_path = migrated_database
     assert database_path.exists()
@@ -80,6 +110,42 @@ def test_initial_migration_creates_expected_schema(
         "created_at",
     ]
 
+    source_uniques = {
+        constraint["name"]: constraint
+        for constraint in inspector.get_unique_constraints("sources")
+    }
+    assert source_uniques["uq_sources_id_user_id"]["column_names"] == ["id", "user_id"]
+
+    card_uniques = {
+        constraint["name"]: constraint
+        for constraint in inspector.get_unique_constraints("cards")
+    }
+    assert card_uniques["uq_cards_id_user_id"]["column_names"] == ["id", "user_id"]
+
+    card_foreign_keys = {
+        constraint["name"]: constraint
+        for constraint in inspector.get_foreign_keys("cards")
+    }
+    assert card_foreign_keys["fk_cards_source_id_user_id_sources"]["constrained_columns"] == [
+        "source_id",
+        "user_id",
+    ]
+    assert card_foreign_keys["fk_cards_source_id_user_id_sources"]["referred_columns"] == [
+        "id",
+        "user_id",
+    ]
+
+    review_log_foreign_keys = {
+        constraint["name"]: constraint
+        for constraint in inspector.get_foreign_keys("review_logs")
+    }
+    assert review_log_foreign_keys["fk_review_logs_card_id_user_id_cards"][
+        "constrained_columns"
+    ] == ["card_id", "user_id"]
+    assert review_log_foreign_keys["fk_review_logs_card_id_user_id_cards"][
+        "referred_columns"
+    ] == ["id", "user_id"]
+
     session_indexes = {
         index["name"]: index for index in inspector.get_indexes("review_sessions")
     }
@@ -100,11 +166,13 @@ def test_initial_migration_creates_expected_schema(
         ).scalar_one()
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
 
-    assert version == "0001"
+    assert version == alembic_head
     assert "ck_cards_status" in table_sql["cards"]
     assert "ck_review_logs_rating" in table_sql["review_logs"]
     assert "ck_review_sessions_status" in table_sql["review_sessions"]
+    assert "ck_review_sessions_step" in table_sql["review_sessions"]
     assert "ck_users_daily_new_card_limit" in table_sql["users"]
+    assert "ck_sources_status" in table_sql["sources"]
     assert "uq_reminders_user_date_kind" in table_sql["reminders"]
     assert "uq_processed_events_event_id" in table_sql["processed_events"]
     assert "uq_users_channel_external_id" in table_sql["users"]
@@ -114,6 +182,7 @@ def test_initial_migration_creates_expected_schema(
 def test_migration_repeat_is_safe_and_preserves_data(
     sqlite_database: tuple[str, Path],
     alembic_config: Config,
+    alembic_head: str,
 ) -> None:
     database_url, _ = sqlite_database
     command.upgrade(alembic_config, "head")
@@ -132,9 +201,142 @@ def test_migration_repeat_is_safe_and_preserves_data(
             ).scalar_one()
 
         assert user_count == 1
-        assert version == "0001"
+        assert version == alembic_head
     finally:
         engine.dispose()
+
+
+def test_0002_upgrade_and_downgrade_preserve_data(
+    sqlite_database: tuple[str, Path],
+    alembic_config: Config,
+    alembic_head: str,
+) -> None:
+    database_url, _ = sqlite_database
+    command.upgrade(alembic_config, "0001")
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with Session(engine) as session:
+            user = User(channel="feishu", external_id="migrate-me", chat_id="oc_migrate")
+            session.add(user)
+            session.flush()
+            source = Source(
+                user_id=user.id,
+                content="迁移保留内容",
+                status=SourceStatus.ACCEPTED,
+            )
+            session.add(source)
+            session.flush()
+            card = Card(user_id=user.id, source_id=source.id, front="问题", back="答案")
+            session.add(card)
+            session.flush()
+            reviewed_at = datetime(2026, 11, 2, 1, 30, tzinfo=UTC)
+            session.add(
+                ReviewLog(
+                    card_id=card.id,
+                    user_id=user.id,
+                    rating=int(ReviewRating.GOOD),
+                    reviewed_at=reviewed_at,
+                    due_before=reviewed_at,
+                    due_after=reviewed_at,
+                )
+            )
+            session.add(ReviewSession(user_id=user.id, current_card_id=card.id))
+            session.add(
+                Reminder(
+                    user_id=user.id,
+                    local_date=date(2026, 11, 2),
+                    kind="daily_review",
+                )
+            )
+            session.commit()
+    finally:
+        engine.dispose()
+
+    command.upgrade(alembic_config, "head")
+
+    revision, counts = _database_state(database_url)
+    assert revision == alembic_head
+    assert counts == {
+        "users": 1,
+        "sources": 1,
+        "cards": 1,
+        "review_logs": 1,
+        "review_sessions": 1,
+        "reminders": 1,
+    }
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.connect() as connection:
+            table_sql = dict(
+                connection.execute(
+                    text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+                ).all()
+            )
+            source_status = connection.execute(text("SELECT status FROM sources")).scalar_one()
+            session_step = connection.execute(
+                text("SELECT step FROM review_sessions")
+            ).scalar_one()
+    finally:
+        engine.dispose()
+
+    assert "fk_cards_source_id_user_id_sources" in table_sql["cards"]
+    assert "fk_review_logs_card_id_user_id_cards" in table_sql["review_logs"]
+    assert "ck_sources_status" in table_sql["sources"]
+    assert "ck_review_sessions_step" in table_sql["review_sessions"]
+    assert source_status == "accepted"
+    assert session_step == "awaiting_review"
+
+    command.downgrade(alembic_config, "0001")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0001"
+    assert counts == {
+        "users": 1,
+        "sources": 1,
+        "cards": 1,
+        "review_logs": 1,
+        "review_sessions": 1,
+        "reminders": 1,
+    }
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.connect() as connection:
+            table_sql = dict(
+                connection.execute(
+                    text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+                ).all()
+            )
+            current_card_id = connection.execute(
+                text("SELECT current_card_id FROM review_sessions")
+            ).scalar_one()
+    finally:
+        engine.dispose()
+
+    assert "fk_cards_source_id_user_id_sources" not in table_sql["cards"]
+    assert "fk_cards_source_id_sources" in table_sql["cards"]
+    assert "fk_review_logs_card_id_user_id_cards" not in table_sql["review_logs"]
+    assert "fk_review_logs_card_id_cards" in table_sql["review_logs"]
+    assert "ck_sources_status" not in table_sql["sources"]
+    assert "ck_review_sessions_step" not in table_sql["review_sessions"]
+    assert "uq_sources_id_user_id" not in table_sql["sources"]
+    assert "uq_cards_id_user_id" not in table_sql["cards"]
+    assert current_card_id is not None
+
+    command.upgrade(alembic_config, "head")
+
+    revision, counts = _database_state(database_url)
+    assert revision == alembic_head
+    assert counts == {
+        "users": 1,
+        "sources": 1,
+        "cards": 1,
+        "review_logs": 1,
+        "review_sessions": 1,
+        "reminders": 1,
+    }
 
 
 def test_foreign_keys_are_enforced(database_engine: Engine) -> None:
@@ -150,6 +352,142 @@ def test_foreign_keys_are_enforced(database_engine: Engine) -> None:
                 "content": "孤儿来源",
             },
         )
+
+
+def test_card_source_must_belong_to_same_user(database_engine: Engine) -> None:
+    with Session(database_engine) as session:
+        first_user = _add_user(session, "ou_first")
+        second_user = _add_user(session, "ou_second")
+        source = _add_source(session, first_user)
+        same_user_card = _add_card(session, first_user, source)
+        session.commit()
+        first_user_id = first_user.id
+        second_user_id = second_user.id
+        source_id = source.id
+        same_user_card_id = same_user_card.id
+
+    with pytest.raises(IntegrityError), Session(database_engine) as session:
+        session.add(
+            Card(
+                user_id=second_user_id,
+                source_id=source_id,
+                front="跨用户问题",
+                back="跨用户答案",
+            )
+        )
+        session.commit()
+
+    with Session(database_engine) as session:
+        cards = list(session.scalars(select(Card)))
+        assert [card.id for card in cards] == [same_user_card_id]
+        assert cards[0].user_id == first_user_id
+
+
+def test_review_log_card_must_belong_to_same_user(database_engine: Engine) -> None:
+    with Session(database_engine) as session:
+        first_user = _add_user(session, "ou_log_first")
+        second_user = _add_user(session, "ou_log_second")
+        source = _add_source(session, first_user)
+        card = _add_card(session, first_user, source)
+        session.commit()
+        card_id = card.id
+        second_user_id = second_user.id
+
+    reviewed_at = datetime(2026, 11, 2, 1, 30, tzinfo=UTC)
+    with pytest.raises(IntegrityError), Session(database_engine) as session:
+        session.add(
+            ReviewLog(
+                card_id=card_id,
+                user_id=second_user_id,
+                rating=int(ReviewRating.GOOD),
+                reviewed_at=reviewed_at,
+                due_before=reviewed_at,
+                due_after=reviewed_at,
+            )
+        )
+        session.commit()
+
+    with Session(database_engine) as session:
+        assert session.scalar(select(func.count()).select_from(ReviewLog)) == 0
+
+
+def test_deleting_source_cascades_cards_and_review_logs(database_engine: Engine) -> None:
+    with Session(database_engine) as session:
+        user = _add_user(session, "ou_source_cascade")
+        source = _add_source(session, user)
+        card = _add_card(session, user, source)
+        reviewed_at = datetime(2026, 11, 2, 1, 30, tzinfo=UTC)
+        session.add(
+            ReviewLog(
+                card_id=card.id,
+                user_id=user.id,
+                rating=int(ReviewRating.GOOD),
+                reviewed_at=reviewed_at,
+                due_before=reviewed_at,
+                due_after=reviewed_at,
+            )
+        )
+        review_session = ReviewSession(user_id=user.id, current_card_id=card.id)
+        session.add(review_session)
+        session.commit()
+        source_id = source.id
+        card_id = card.id
+        review_session_id = review_session.id
+
+    with Session(database_engine) as session:
+        stored_source = session.get(Source, source_id)
+        assert stored_source is not None
+        session.delete(stored_source)
+        session.commit()
+
+    with Session(database_engine) as session:
+        assert session.get(Card, card_id) is None
+        assert session.scalar(select(func.count()).select_from(ReviewLog)) == 0
+        stored_session = session.get(ReviewSession, review_session_id)
+        assert stored_session is not None
+        assert stored_session.current_card_id is None
+
+
+def test_deleting_user_cascades_all_user_scoped_rows(database_engine: Engine) -> None:
+    with Session(database_engine) as session:
+        user = _add_user(session, "ou_user_cascade")
+        source = _add_source(session, user)
+        card = _add_card(session, user, source)
+        reviewed_at = datetime(2026, 11, 2, 1, 30, tzinfo=UTC)
+        session.add(
+            ReviewLog(
+                card_id=card.id,
+                user_id=user.id,
+                rating=int(ReviewRating.GOOD),
+                reviewed_at=reviewed_at,
+                due_before=reviewed_at,
+                due_after=reviewed_at,
+            )
+        )
+        session.add(ReviewSession(user_id=user.id, current_card_id=card.id))
+        session.add(
+            Reminder(
+                user_id=user.id,
+                local_date=date(2026, 11, 2),
+                kind="daily_review",
+            )
+        )
+        session.commit()
+        user_id = user.id
+
+    with Session(database_engine) as session:
+        stored_user = session.get(User, user_id)
+        assert stored_user is not None
+        session.delete(stored_user)
+        session.commit()
+
+    with Session(database_engine) as session:
+        assert session.scalar(select(func.count()).select_from(User)) == 0
+        assert session.scalar(select(func.count()).select_from(Source)) == 0
+        assert session.scalar(select(func.count()).select_from(Card)) == 0
+        assert session.scalar(select(func.count()).select_from(ReviewLog)) == 0
+        assert session.scalar(select(func.count()).select_from(ReviewSession)) == 0
+        assert session.scalar(select(func.count()).select_from(Reminder)) == 0
 
 
 def test_reminder_unique_constraint(database_engine: Engine) -> None:
@@ -254,6 +592,113 @@ def test_card_status_and_rating_constraints(database_engine: Engine) -> None:
                 "due_after": "2026-11-03 00:00:00.000000",
             },
         )
+
+
+def test_source_status_values_are_constrained(database_engine: Engine) -> None:
+    with Session(database_engine) as session:
+        user = _add_user(session, "ou_source_status")
+        session.commit()
+        user_id = user.id
+
+    insert_sql = text(
+        "INSERT INTO sources (id, user_id, content, status) "
+        "VALUES (:id, :user_id, :content, :status)"
+    )
+    with pytest.raises(IntegrityError), database_engine.begin() as connection:
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-000000000030",
+                "user_id": user_id,
+                "content": "非法状态",
+                "status": "processing",
+            },
+        )
+
+    default_source_id = "00000000-0000-0000-0000-000000000031"
+    accepted_source_id = "00000000-0000-0000-0000-000000000032"
+    with database_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO sources (id, user_id, content) "
+                "VALUES (:id, :user_id, :content)"
+            ),
+            {
+                "id": default_source_id,
+                "user_id": user_id,
+                "content": "默认状态",
+            },
+        )
+        connection.execute(
+            insert_sql,
+            {
+                "id": accepted_source_id,
+                "user_id": user_id,
+                "content": "已接受",
+                "status": "accepted",
+            },
+        )
+
+    with Session(database_engine) as session:
+        default_source = session.get(Source, default_source_id)
+        accepted_source = session.get(Source, accepted_source_id)
+
+    assert default_source is not None
+    assert accepted_source is not None
+    assert default_source.status is SourceStatus.PENDING
+    assert accepted_source.status is SourceStatus.ACCEPTED
+
+
+def test_review_step_values_are_constrained(database_engine: Engine) -> None:
+    with Session(database_engine) as session:
+        default_user = _add_user(session, "ou_step_default")
+        invalid_user = _add_user(session, "ou_step_invalid")
+        revealed_user = _add_user(session, "ou_step_revealed")
+        session.commit()
+        default_user_id = default_user.id
+        invalid_user_id = invalid_user.id
+        revealed_user_id = revealed_user.id
+
+    with pytest.raises(IntegrityError), database_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO review_sessions (id, user_id, step) "
+                "VALUES (:id, :user_id, :step)"
+            ),
+            {
+                "id": "00000000-0000-0000-0000-000000000040",
+                "user_id": invalid_user_id,
+                "step": "presenting",
+            },
+        )
+
+    default_session_id = "00000000-0000-0000-0000-000000000041"
+    revealed_session_id = "00000000-0000-0000-0000-000000000042"
+    with database_engine.begin() as connection:
+        connection.execute(
+            text("INSERT INTO review_sessions (id, user_id) VALUES (:id, :user_id)"),
+            {"id": default_session_id, "user_id": default_user_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO review_sessions (id, user_id, step) "
+                "VALUES (:id, :user_id, :step)"
+            ),
+            {
+                "id": revealed_session_id,
+                "user_id": revealed_user_id,
+                "step": "answer_revealed",
+            },
+        )
+
+    with Session(database_engine) as session:
+        default_session = session.get(ReviewSession, default_session_id)
+        revealed_session = session.get(ReviewSession, revealed_session_id)
+
+    assert default_session is not None
+    assert revealed_session is not None
+    assert default_session.step is ReviewStep.AWAITING_REVIEW
+    assert revealed_session.step is ReviewStep.ANSWER_REVEALED
 
 
 def test_only_one_active_review_session_per_user(database_engine: Engine) -> None:

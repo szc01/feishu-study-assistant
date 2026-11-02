@@ -17,11 +17,24 @@ class CardStatus(StrEnum):
     DELETED = "deleted"
 
 
+class SourceStatus(StrEnum):
+    PENDING = "pending"
+    DRAFTED = "drafted"
+    ACCEPTED = "accepted"
+    FAILED = "failed"
+
+
 class ReviewRating(IntEnum):
     AGAIN = 1
     HARD = 2
     GOOD = 3
     EASY = 4
+
+
+class ReviewStep(StrEnum):
+    AWAITING_REVIEW = "awaiting_review"
+    ANSWER_REVEALED = "answer_revealed"
+    AWAITING_RATING = "awaiting_rating"
 
 
 class ReviewSessionStatus(StrEnum):

@@ -36,7 +36,7 @@ cp .env.example .env
 | --- | --- | --- | --- |
 | `DATABASE_URL` | 是 | 无 | SQLAlchemy 连接字符串，本地使用 `sqlite:///data/study.db` |
 | `APP_ENV` | 否 | `development` | `development`、`test` 或 `production` |
-| `LOG_LEVEL` | 否 | `INFO` | 日志级别 |
+| `LOG_LEVEL` | 否 | `INFO` | 应用日志级别，作用于 `app` 命名空间及根日志 |
 
 缺少 `DATABASE_URL` 时应用拒绝启动。
 
@@ -49,7 +49,7 @@ mkdir -p data
 alembic upgrade head
 ```
 
-迁移必须在部署流程中显式执行，应用启动时不会自动迁移。`alembic upgrade head` 可重复执行，已应用的迁移不会重复写入。
+迁移必须在部署流程中显式执行，应用启动时不会自动迁移。`alembic upgrade head` 可重复执行，已应用的迁移不会重复写入。当前包含 `0001`（初始结构）和 `0002`（用户一致性、状态约束与表结构加固）；`0002` 使用 SQLite batch 模式重建表，并在降级时可回到 `0001`。
 
 ```bash
 alembic current
@@ -73,7 +73,7 @@ curl http://127.0.0.1:8000/healthz
 {"status":"ok"}
 ```
 
-数据库不可用时返回 HTTP 503，错误信息不包含数据库路径。
+健康检查会验证数据库连通性、`alembic_version` 是否存在，以及当前 revision 是否等于代码中的 Alembic head。数据库不可用、未迁移或 revision 过期时返回 HTTP 503，错误信息不包含数据库路径、连接字符串或内部异常文本；请先执行 `alembic upgrade head`。
 
 必须只启动一个 Uvicorn worker。后续飞书长连接和定时任务都要求常驻单进程，多 worker 会导致重复消费事件和重复发送提醒；本项目不支持部署到无状态按需运行的 Serverless 平台。
 
@@ -113,15 +113,17 @@ tests/               测试
 ## 数据模型
 
 - `users`：渠道、外部 ID、聊天 ID、时区、提醒时间、每日新卡上限
-- `sources`：原始学习内容及处理状态
+- `sources`：原始学习内容及处理状态（`pending`、`drafted`、`accepted`、`failed`）
 - `cards`：正反面、标签 JSON、状态、FSRS JSON、到期时间
 - `review_logs`：评分、复习时间、评分前后到期时间
-- `review_sessions`：当前卡片、步骤、版本号；每个用户最多一个活动会话
+- `review_sessions`：当前卡片、步骤（`awaiting_review`、`answer_revealed`、`awaiting_rating`）、版本号；每个用户最多一个活动会话
 - `processed_events`：已处理的飞书事件 ID
 - `reminders`：用户、本地日期、提醒类型、发送时间
+
+`sources`、`cards` 均以 `(id, user_id)` 唯一，`cards.source_id` 与 `review_logs.card_id` 通过复合外键绑定到同一用户的来源与卡片，防止跨用户引用。删除用户时，其来源、卡片、复习记录、会话和提醒按外键级联清理。
 
 `reminders` 在用户首次领取发送任务时先写入记录（`sent_at` 可为空），利用 `UNIQUE(user_id, local_date, kind)` 保证进程重启后也不会重复发送同一天的同类提醒。
 
 ## PR1 范围外
 
-本阶段不实现飞书长连接、AI 生成、FSRS 算法、定时提醒、管理页面或部署脚本，也不引入这些功能所需的依赖。来源处理状态机和提醒发送流程将在后续 PR 中定义。
+本阶段不实现飞书长连接、AI 生成、FSRS 算法、定时提醒、管理页面或部署脚本，也不引入这些功能所需的依赖。来源与复习会话的状态取值已由数据库约束，但状态流转和提醒发送流程将在后续 PR 中定义。

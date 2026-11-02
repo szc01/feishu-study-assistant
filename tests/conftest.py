@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -7,6 +8,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from app.config import get_settings
 
@@ -18,6 +20,19 @@ def _clear_settings_cache() -> Iterator[None]:
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging_state() -> Iterator[None]:
+    app_logger = logging.getLogger("app")
+    root_logger = logging.getLogger()
+    previous_app_level = app_logger.level
+    previous_root_level = root_logger.level
+    previous_root_handlers = list(root_logger.handlers)
+    yield
+    app_logger.setLevel(previous_app_level)
+    root_logger.setLevel(previous_root_level)
+    root_logger.handlers[:] = previous_root_handlers
 
 
 @pytest.fixture
@@ -42,6 +57,13 @@ def alembic_config(sqlite_database: tuple[str, Path]) -> Config:
     config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
     config.attributes["database_url"] = database_url
     return config
+
+
+@pytest.fixture
+def alembic_head(alembic_config: Config) -> str:
+    head = ScriptDirectory.from_config(alembic_config).get_current_head()
+    assert head is not None
+    return head
 
 
 @pytest.fixture

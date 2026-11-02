@@ -9,6 +9,7 @@ from sqlalchemy import (
     CheckConstraint,
     Date,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -29,6 +30,8 @@ from app.domain.types import (
     DEFAULT_TIMEZONE,
     CardStatus,
     ReviewSessionStatus,
+    ReviewStep,
+    SourceStatus,
     new_uuid,
     utc_now,
 )
@@ -84,7 +87,14 @@ class User(Base):
 
 class Source(Base):
     __tablename__ = "sources"
-    __table_args__ = (Index("ix_sources_user_id_created_at", "user_id", "created_at"),)
+    __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_sources_id_user_id"),
+        CheckConstraint(
+            "status IN ('pending', 'drafted', 'accepted', 'failed')",
+            name="ck_sources_status",
+        ),
+        Index("ix_sources_user_id_created_at", "user_id", "created_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     user_id: Mapped[str] = mapped_column(
@@ -93,10 +103,17 @@ class Source(Base):
         nullable=False,
     )
     content: Mapped[str] = mapped_column(Text(), nullable=False)
-    status: Mapped[str] = mapped_column(
-        String(16),
+    status: Mapped[SourceStatus] = mapped_column(
+        SAEnum(
+            SourceStatus,
+            native_enum=False,
+            length=16,
+            values_callable=_enum_values,
+            create_constraint=False,
+            validate_strings=True,
+        ),
         nullable=False,
-        default="pending",
+        default=SourceStatus.PENDING,
         server_default=text("'pending'"),
     )
     created_at: Mapped[datetime] = mapped_column(
@@ -117,9 +134,16 @@ class Source(Base):
 class Card(Base):
     __tablename__ = "cards"
     __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_cards_id_user_id"),
         CheckConstraint(
             "status IN ('draft', 'active', 'suspended', 'deleted')",
             name="ck_cards_status",
+        ),
+        ForeignKeyConstraint(
+            ["source_id", "user_id"],
+            ["sources.id", "sources.user_id"],
+            name="fk_cards_source_id_user_id_sources",
+            ondelete="CASCADE",
         ),
         Index("ix_cards_user_id_status_due_at", "user_id", "status", "due_at"),
     )
@@ -130,11 +154,7 @@ class Card(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
     )
-    source_id: Mapped[str] = mapped_column(
-        String(36),
-        ForeignKey("sources.id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    source_id: Mapped[str] = mapped_column(String(36), nullable=False)
     front: Mapped[str] = mapped_column(Text(), nullable=False)
     back: Mapped[str] = mapped_column(Text(), nullable=False)
     tags: Mapped[list[str]] = mapped_column(
@@ -177,16 +197,18 @@ class ReviewLog(Base):
     __tablename__ = "review_logs"
     __table_args__ = (
         CheckConstraint("rating IN (1, 2, 3, 4)", name="ck_review_logs_rating"),
+        ForeignKeyConstraint(
+            ["card_id", "user_id"],
+            ["cards.id", "cards.user_id"],
+            name="fk_review_logs_card_id_user_id_cards",
+            ondelete="CASCADE",
+        ),
         Index("ix_review_logs_user_id_reviewed_at", "user_id", "reviewed_at"),
         Index("ix_review_logs_card_id", "card_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    card_id: Mapped[str] = mapped_column(
-        String(36),
-        ForeignKey("cards.id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    card_id: Mapped[str] = mapped_column(String(36), nullable=False)
     user_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -204,6 +226,10 @@ class ReviewSession(Base):
         CheckConstraint(
             "status IN ('active', 'completed', 'abandoned')",
             name="ck_review_sessions_status",
+        ),
+        CheckConstraint(
+            "step IN ('awaiting_review', 'answer_revealed', 'awaiting_rating')",
+            name="ck_review_sessions_step",
         ),
         CheckConstraint("version >= 1", name="ck_review_sessions_version_positive"),
         Index(
@@ -226,10 +252,17 @@ class ReviewSession(Base):
         ForeignKey("cards.id", ondelete="SET NULL"),
         nullable=True,
     )
-    step: Mapped[str] = mapped_column(
-        String(32),
+    step: Mapped[ReviewStep] = mapped_column(
+        SAEnum(
+            ReviewStep,
+            native_enum=False,
+            length=32,
+            values_callable=_enum_values,
+            create_constraint=False,
+            validate_strings=True,
+        ),
         nullable=False,
-        default="awaiting_review",
+        default=ReviewStep.AWAITING_REVIEW,
         server_default=text("'awaiting_review'"),
     )
     version: Mapped[int] = mapped_column(
