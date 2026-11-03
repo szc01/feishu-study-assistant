@@ -51,7 +51,20 @@ class FeishuMessageHandler:
         self._executor = executor
 
     def handle(self, message: IncomingTextMessage) -> None:
-        self._executor.submit(self._process(message))
+        claim = self._claim(message)
+        if claim is None:
+            return
+        coro = self._process(message, claim)
+        try:
+            self._executor.submit(coro)
+        except Exception as exc:
+            coro.close()
+            self._mark_failed(claim, type(exc).__name__)
+            logger.error(
+                "飞书事件提交失败 event_id=%s error_type=%s",
+                message.event_id,
+                type(exc).__name__,
+            )
 
     def recover_pending_events(self, *, limit: int = 50) -> int:
         with self._database.session() as session:
@@ -77,11 +90,12 @@ class FeishuMessageHandler:
             recovered += 1
         return recovered
 
-    async def _process(self, message: IncomingTextMessage) -> None:
+    async def _process(
+        self,
+        message: IncomingTextMessage,
+        claim: EventClaim,
+    ) -> None:
         try:
-            claim = self._claim(message)
-            if claim is None:
-                return
             await self._process_claim(message, claim)
         except Exception as exc:
             logger.error(

@@ -209,13 +209,15 @@ python -m app.channels.feishu.worker
 
 领取使用唯一约束加条件 `UPDATE`，不做先读后写。完成和失败标记必须匹配 `event_id + claim_token + status=processing`，旧 token 无法覆盖新 claim 的结果。单次飞书投递仍最多自动尝试 2 次；跨投递的总尝试次数上限为 5 次。成功完成后清除消息 payload 和 `claim_token`；第 5 次尝试仍失败时保留 `failed` 状态和错误类型，同时清除消息 payload 与 token，避免继续恢复。失败记录不再删除，也不再使用 `release_event`。
 
+claim 在 `FeishuMessageHandler.handle()` 内同步执行并单独提交，随后才向执行器提交处理协程；因此飞书回调返回前事件已落库，worker 在回调返回后、协程开始前崩溃也能在下次启动时恢复。回调内不执行 AI 生成、业务工作流、消息发送或恢复扫描，只做一次短数据库 claim。claim 未命中（重复或已完成事件）时不提交协程。claim 成功但执行器拒绝提交时，handler 关闭协程并以当前 token 调用 `mark_event_failed`，事件保持 `failed` 且保留 payload 供下次启动恢复；若标记本身也失败，事件保持 `processing` 和有效 token，仍可恢复。失败日志只记录事件 ID 和异常类型。
+
 worker 在构造 handler 后、启动提醒调度器和长连接前执行一次启动恢复：查询状态为 `processing` 或 `failed`、`attempts < 5` 且恢复字段完整的事件，按 `updated_at`、`id` 稳定排序，最多 50 条；重新 claim 后提交到同一执行器，复用普通处理路径。恢复失败时 worker 以固定的“事件恢复失败”启动错误退出，日志只记录恢复数量和异常类型，不记录 SQL、消息正文或底层异常文本。
 
 投递语义为 at-least-once，而不是 exactly-once：进程在发送回复前崩溃时，事件会在下次启动恢复后重新处理；发送成功后、标记完成前崩溃时，恢复可能再次发送回复。重复回复是当前方案接受的已知代价；PR7A 不实现完整 outbox 或幂等键，也不提供自动重放调度器或人工重放入口。`/ping`、复习会话和卡片生成的行为不变。若首次发送实际成功但客户端报错，同一投递内的重试同样可能产生重复回复。
 
 用户以 `channel=feishu`、`open_id` 作为外部 ID 落库；同一用户再次发消息会更新其 `chat_id`。消息正文、open_id 和 App Secret 不写入应用日志；worker 只记录启动、关闭、事件 ID、恢复数量、处理结果和错误类型。
 
-日志中的“飞书事件已入队”只表示 handler 已把任务提交给执行器，不代表 AI 生成或回复已完成；只有 handler 在 `mark_event_completed` 成功后才记录“飞书事件处理完成”。解析失败、提交失败和任务执行失败分别使用各自的固定日志。
+日志中的“飞书事件已入队”表示事件 claim 已提交且处理协程已提交给执行器，不代表 AI 生成或回复已完成；只有 handler 在 `mark_event_completed` 成功后才记录“飞书事件处理完成”。解析失败、提交失败和任务执行失败分别使用各自的固定日志。
 
 ## 飞书内容工作流（PR5A）
 

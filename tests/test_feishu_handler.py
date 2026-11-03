@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Iterator
 from concurrent.futures import Future
@@ -16,6 +17,7 @@ from app.channels.base import (
     OutgoingContent,
     OutgoingText,
 )
+from app.channels.feishu import handler as handler_module
 from app.channels.feishu.cards import build_help_card
 from app.channels.feishu.commands import PONG_TEXT
 from app.channels.feishu.errors import FeishuDeliveryError
@@ -85,6 +87,20 @@ class DeferredExecutor:
         for coro in self.coroutines:
             coro.close()
         self.coroutines.clear()
+
+
+class RejectingExecutor:
+    def __init__(self) -> None:
+        self.coroutines: list[Any] = []
+        self.submitted = 0
+
+    def submit(self, coro: Any) -> Future[None]:
+        self.submitted += 1
+        self.coroutines.append(coro)
+        raise RuntimeError("SECRET-SUBMIT-DETAIL")
+
+    def close(self) -> None:
+        pass
 
 
 class FakeWorkflow:
@@ -284,12 +300,211 @@ def test_handle_returns_before_workflow_runs(
         executor=executor,
     )
 
-    handler.handle(_message())
+    handler.handle(_message(text="私密学习内容"))
 
     assert executor.submitted == 1
     assert workflow.calls == []
     assert sender.text_replies == []
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.PROCESSING
+    assert event.attempts == 1
+    assert event.claim_token is not None
+    assert len(event.claim_token) == 36
+    assert event.message_id == "om_1"
+    assert event.chat_id == "oc_1"
+    assert event.chat_type == "p2p"
+    assert event.sender_open_id == "ou_1"
+    assert event.sender_type == "user"
+    assert event.text == "私密学习内容"
     executor.close()
+
+
+def test_duplicate_handle_does_not_submit_second_coroutine(
+    database: Database,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
+) -> None:
+    executor = DeferredExecutor()
+    handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=executor,
+    )
+    message = _message()
+
+    handler.handle(message)
+    handler.handle(message)
+
+    assert executor.submitted == 1
+    assert workflow.calls == []
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.PROCESSING
+    assert event.attempts == 1
+    assert event.claim_token is not None
+    assert event.text == "学习内容"
+    executor.close()
+
+
+def test_unstarted_claimed_event_is_recovered_after_executor_close(
+    database: Database,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
+) -> None:
+    deferred_executor = DeferredExecutor()
+    first_handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=deferred_executor,
+    )
+    first_handler.handle(_message(text="崩溃前已 claim"))
+
+    unstarted_event = _event(database)
+    assert unstarted_event is not None
+    assert unstarted_event.status is ProcessedEventStatus.PROCESSING
+    assert unstarted_event.text == "崩溃前已 claim"
+    deferred_executor.close()
+
+    recovered_handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=ImmediateExecutor(),
+    )
+
+    assert recovered_handler.recover_pending_events() == 1
+
+    assert workflow.calls[0][3] == "崩溃前已 claim"
+    assert sender.text_replies == [("om_1", "workflow-ok")]
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.COMPLETED
+    assert event.attempts == 2
+    assert event.claim_token is None
+    assert event.text is None
+
+
+def test_submit_failure_marks_event_failed_and_logs_safely(
+    database: Database,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    executor = RejectingExecutor()
+    handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=executor,
+    )
+    message = _message(text="SECRET-MESSAGE-BODY")
+
+    with caplog.at_level(logging.ERROR, logger="app.channels.feishu.handler"):
+        handler.handle(message)
+
+    assert executor.submitted == 1
+    assert inspect.getcoroutinestate(executor.coroutines[0]) == inspect.CORO_CLOSED
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.FAILED
+    assert event.attempts == 1
+    assert event.claim_token is not None
+    assert event.text == "SECRET-MESSAGE-BODY"
+    assert event.message_id == "om_1"
+    assert workflow.calls == []
+    assert sender.text_replies == []
+    assert "飞书事件提交失败" in caplog.text
+    assert message.event_id in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "SECRET-MESSAGE-BODY" not in caplog.text
+    assert "SECRET-SUBMIT-DETAIL" not in caplog.text
+
+
+def test_submit_failure_event_is_recovered_by_new_handler(
+    database: Database,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
+) -> None:
+    first_handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=RejectingExecutor(),
+    )
+    first_handler.handle(_message(text="submit 失败后恢复"))
+
+    recovered_handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=ImmediateExecutor(),
+    )
+
+    assert recovered_handler.recover_pending_events() == 1
+
+    assert workflow.calls[0][3] == "submit 失败后恢复"
+    assert sender.text_replies == [("om_1", "workflow-ok")]
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.COMPLETED
+    assert event.attempts == 2
+    assert event.claim_token is None
+    assert event.text is None
+
+
+def test_mark_failed_error_leaves_processing_event_recoverable(
+    database: Database,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def failing_mark(*args: Any, **kwargs: Any) -> bool:
+        raise RuntimeError("SECRET-MARK-DETAIL")
+
+    monkeypatch.setattr(handler_module, "mark_event_failed", failing_mark)
+    handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=RejectingExecutor(),
+    )
+    message = _message(text="SECRET-MESSAGE-BODY")
+
+    with caplog.at_level(logging.ERROR, logger="app.channels.feishu.handler"):
+        handler.handle(message)
+
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.PROCESSING
+    assert event.attempts == 1
+    assert event.claim_token is not None
+    assert event.text == "SECRET-MESSAGE-BODY"
+    assert "飞书事件失败状态写入失败" in caplog.text
+    assert "SECRET-MESSAGE-BODY" not in caplog.text
+    assert "SECRET-SUBMIT-DETAIL" not in caplog.text
+    assert "SECRET-MARK-DETAIL" not in caplog.text
+
+    recovered_handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=ImmediateExecutor(),
+    )
+
+    assert recovered_handler.recover_pending_events() == 1
+
+    assert workflow.calls[0][3] == "SECRET-MESSAGE-BODY"
+    assert sender.text_replies == [("om_1", "workflow-ok")]
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.COMPLETED
+    assert event.attempts == 2
+    assert event.claim_token is None
+    assert event.text is None
 
 
 def test_duplicate_event_is_not_processed_twice(
