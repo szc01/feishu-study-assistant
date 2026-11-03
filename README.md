@@ -1,6 +1,6 @@
 # 飞书学习助手
 
-当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期、PR4 飞书机器人基础能力、PR5A 内容工作流、PR5B 复习会话和每日提醒，以及 PR6 生产部署与运维：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、学习内容转卡片草稿、`/pending` / `/accept` / `/discard`、`/review` / `/answer` / `/rate` / `/stop` / `/retry`、复习会话状态机、每日飞书提醒、事件租约与两次尝试。AI 调用在独立线程执行，不阻塞飞书长连接回调。每日提醒由 APScheduler 在 worker 进程内调度，仅运行在飞书 worker，不随 FastAPI 启动。PR6 增加 Docker Compose、systemd 单元、生产预检、SQLite 在线备份与运维文档。群聊 @机器人、交互卡片按钮、管理页面与完整 outbox 尚未实现。
+当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期、PR4 飞书机器人基础能力、PR5A 内容工作流、PR5B 复习会话和每日提醒，以及 PR6 生产部署与运维：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、学习内容转卡片草稿、`/pending` / `/accept` / `/discard`、`/review` / `/answer` / `/rate` / `/stop` / `/retry`、复习会话状态机、每日飞书提醒、事件租约、每次投递两次尝试、最多 5 次总尝试与启动恢复。AI 调用在独立线程执行，不阻塞飞书长连接回调。每日提醒由 APScheduler 在 worker 进程内调度，仅运行在飞书 worker，不随 FastAPI 启动。PR6 增加 Docker Compose、systemd 单元、生产预检、SQLite 在线备份与运维文档。PR7A 增加可恢复事件收件箱：持久化事件 payload、claim token，并在 worker 启动时恢复遗留事件；投递语义为 at-least-once。群聊 @机器人、交互卡片按钮、管理页面与完整 outbox 尚未实现。
 
 ## 环境要求
 
@@ -61,13 +61,15 @@ mkdir -p data
 alembic upgrade head
 ```
 
-迁移必须在部署流程中显式执行，应用启动时不会自动迁移。`alembic upgrade head` 可重复执行，已应用的迁移不会重复写入。当前包含 `0001`（初始结构）、`0002`（用户一致性、状态约束与表结构加固）、`0003`（内容工作流）、`0004`（单用户单 open source）、`0005`（复习会话复合外键与提醒投递状态）和 `0006`（复习日志关联会话）；`0002`、`0003`、`0005` 与 `0006` 使用 SQLite batch 模式重建表，均可降级到上一版本。`0003` 为来源增加 `external_message_id` 与 `(user_id, external_message_id)` 唯一约束，为卡片增加 `source_quote`、`confidence`，为事件表增加 `status`、`attempts`、`updated_at`、`last_error_type`；升级时已有事件视为 `completed`，已有来源的消息 ID 与已有卡片的摘录、置信度均为空。降级到 `0002` 时 `discarded` 来源会归一为 `failed`，其余数据保留。
+迁移必须在部署流程中显式执行，应用启动时不会自动迁移。`alembic upgrade head` 可重复执行，已应用的迁移不会重复写入。当前包含 `0001`（初始结构）、`0002`（用户一致性、状态约束与表结构加固）、`0003`（内容工作流）、`0004`（单用户单 open source）、`0005`（复习会话复合外键与提醒投递状态）、`0006`（复习日志关联会话）和 `0007`（可恢复事件收件箱）；`0002`、`0003`、`0005`、`0006` 与 `0007` 使用 SQLite batch 模式重建表，均可降级到上一版本。`0003` 为来源增加 `external_message_id` 与 `(user_id, external_message_id)` 唯一约束，为卡片增加 `source_quote`、`confidence`，为事件表增加 `status`、`attempts`、`updated_at`、`last_error_type`；升级时已有事件视为 `completed`，已有来源的消息 ID 与已有卡片的摘录、置信度均为空。降级到 `0002` 时 `discarded` 来源会归一为 `failed`，其余数据保留。
 
 `0004` 增加部分唯一索引 `uq_sources_one_open_per_user ON sources(user_id) WHERE status IN ('pending', 'drafted')`，同一用户最多只能有一条 `pending` 或 `drafted` 来源，`failed`、`accepted`、`discarded` 不占用该约束。升级前如果同一用户已存在多条 open source，`0004` 会因唯一约束失败并保持原 revision，不会删除或静默修改任何数据；需要手动把多余来源改为终态（或只保留一条）后重新执行 `alembic upgrade head`。降级 `0004` 到 `0003` 只删除该索引，保留全部数据。
 
 `0005` 修改 `review_sessions.current_card_id` 为复合外键 `(current_card_id, user_id) -> cards(id, user_id) ON DELETE CASCADE`，替换原先的单列外键；`current_card_id` 仍允许 NULL，非空时卡片必须与 session 属于同一用户，删除当前卡片会级联删除该复习会话（复习历史 `review_logs` 保留）。同时为 `reminders` 增加投递状态：`status`（`delivering` / `sent` / `failed`，默认 `sent`）、`attempts`（默认 1，`>=1`）、`updated_at`（UTC，默认 `CURRENT_TIMESTAMP`）和 `last_error_type`（可空）；已有提醒视为 `sent`。降级 `0005` 会还原单列外键并移除提醒投递列，保留全部数据。
 
 `0006` 为 `review_logs` 增加可空 `session_id`（`String(36)`），并通过单列外键 `fk_review_logs_session_id_review_sessions` 引用 `review_sessions.id`，删除会话时 `ON DELETE SET NULL`，复习日志本身保留。该列建立索引 `ix_review_logs_session_id`。升级前已有的日志 `session_id` 保持 NULL，不做基于时间的回填，避免把历史评分错误归入某个会话。降级 `0006` 只删除索引、外键和列，保留全部日志数据。
+
+`0007` 为 `processed_events` 增加可空的恢复字段：`claim_token`（`String(36)`）、`message_id`、`chat_id`、`sender_open_id`（`String(128)`）、`chat_type`（`String(16)`）、`sender_type`（`String(32)`）和 `text`（`Text`），并增加索引 `ix_processed_events_status_updated_at(status, updated_at)`。升级前已有事件的新字段全部保持 NULL，不回填、不伪造历史消息；降级 `0007` 删除索引和这些列，保留已有事件记录。
 
 ```bash
 alembic current
@@ -195,21 +197,23 @@ python -m app.channels.feishu.worker
 
 帮助卡片和草稿摘要卡片只包含标题、说明和纯文本元素，不包含按钮或回调数据，因此 PR5A 仍不实现 `card.action.trigger`。
 
-### 幂等与失败处理
+### 幂等、恢复与失败处理
 
-每条事件先通过 `processed_events.event_id` 唯一约束领取（claim），事件记录包含 `status`、`attempts`、`updated_at` 和 `last_error_type`：
+每条事件先通过 `processed_events.event_id` 唯一约束领取（claim）。事件记录包含 `status`、`attempts`、`updated_at`、`last_error_type`、`claim_token` 以及原始消息字段（`message_id`、`chat_id`、`chat_type`、`sender_open_id`、`sender_type`、`text`）：
 
-- 新事件插入为 `processing`、`attempts=1`；
+- 新事件插入为 `processing`、`attempts=1`，保存完整消息 payload 和本次 claim token；
 - `completed` 事件直接忽略；
-- `failed` 事件可重新领取，`attempts+1`；
-- `processing` 且租约未超过 5 分钟的事件忽略；
-- `processing` 且超过 5 分钟的陈旧事件可重新领取，`attempts+1`。
+- `failed` 事件可重新领取，`attempts+1` 并轮换 claim token；
+- 普通投递中，`processing` 且租约未超过 5 分钟的事件忽略；超过 5 分钟的陈旧事件可重新领取，`attempts+1` 并轮换 token；
+- worker 启动恢复允许重领单进程内遗留的 `processing` 事件，同样受总尝试次数限制。
 
-领取使用唯一约束加条件 `UPDATE`，不做先读后写。每次事件投递最多自动尝试 2 次：第一次失败标记为 `failed` 后立即重领并重试；第二次仍失败时保留 `failed` 记录并记录 `error_type`，不再继续重试，避免无限循环和重复消息风暴。失败记录不再删除，也不再使用 `release_event`。
+领取使用唯一约束加条件 `UPDATE`，不做先读后写。完成和失败标记必须匹配 `event_id + claim_token + status=processing`，旧 token 无法覆盖新 claim 的结果。单次飞书投递仍最多自动尝试 2 次；跨投递的总尝试次数上限为 5 次。成功完成后清除消息 payload 和 `claim_token`；第 5 次尝试仍失败时保留 `failed` 状态和错误类型，同时清除消息 payload 与 token，避免继续恢复。失败记录不再删除，也不再使用 `release_event`。
 
-已知风险：`processing` 租约超过 5 分钟后可被重领，但当前长连接不会主动重放事件，也没有人工重放入口；claim 成功、处理完成前进程崩溃仍可能丢失该次处理。PR5B 将设计 outbox、恢复任务或人工重放入口覆盖该窗口。若首次发送实际成功但客户端报错，重试可能产生重复回复；这是当前两次尝试策略的已知代价。
+worker 在构造 handler 后、启动提醒调度器和长连接前执行一次启动恢复：查询状态为 `processing` 或 `failed`、`attempts < 5` 且恢复字段完整的事件，按 `updated_at`、`id` 稳定排序，最多 50 条；重新 claim 后提交到同一执行器，复用普通处理路径。恢复失败时 worker 以固定的“事件恢复失败”启动错误退出，日志只记录恢复数量和异常类型，不记录 SQL、消息正文或底层异常文本。
 
-用户以 `channel=feishu`、`open_id` 作为外部 ID 落库；同一用户再次发消息会更新其 `chat_id`。消息正文、open_id 和 App Secret 不写入应用日志；worker 只记录启动、关闭、事件 ID、处理结果和错误类型。
+投递语义为 at-least-once，而不是 exactly-once：进程在发送回复前崩溃时，事件会在下次启动恢复后重新处理；发送成功后、标记完成前崩溃时，恢复可能再次发送回复。重复回复是当前方案接受的已知代价；PR7A 不实现完整 outbox 或幂等键，也不提供自动重放调度器或人工重放入口。`/ping`、复习会话和卡片生成的行为不变。若首次发送实际成功但客户端报错，同一投递内的重试同样可能产生重复回复。
+
+用户以 `channel=feishu`、`open_id` 作为外部 ID 落库；同一用户再次发消息会更新其 `chat_id`。消息正文、open_id 和 App Secret 不写入应用日志；worker 只记录启动、关闭、事件 ID、恢复数量、处理结果和错误类型。
 
 日志中的“飞书事件已入队”只表示 handler 已把任务提交给执行器，不代表 AI 生成或回复已完成；只有 handler 在 `mark_event_completed` 成功后才记录“飞书事件处理完成”。解析失败、提交失败和任务执行失败分别使用各自的固定日志。
 
@@ -521,7 +525,7 @@ ruff check .
 mypy app scripts
 ```
 
-测试全部使用 `pytest` 临时目录中的 SQLite 数据库，不读取或修改 `data/study.db`，也不访问真实飞书、模型或用户数据；LLM 适配器测试使用 `httpx.MockTransport` 和注入的 sleep，不会发出真实网络请求。飞书测试使用普通 dict 或离线构造的 SDK 事件对象，client、runtime、generator 和 executor 均通过 fake 注入，不启动真实长连接，也不访问飞书 API；执行器测试等待真实线程任务完成，但只执行短协程，不等待真实 AI。迁移测试覆盖 `0003`、`0005` 与 `0006` 的升级、降级、再次升级、数据保留、唯一约束、CHECK 约束以及 `review_logs.session_id` 外键与索引。提醒调度器测试使用 fake scheduler，不启动后台线程。PR6 测试覆盖生产预检、SQLite 在线备份与保留策略、Dockerfile/Compose 静态约束、systemd 单元、部署文档必备章节以及 Git 忽略规则；备份测试只使用临时目录和临时数据库，不触碰 `data/study.db`。临时数据库文件在测试结束后清理。
+测试全部使用 `pytest` 临时目录中的 SQLite 数据库，不读取或修改 `data/study.db`，也不访问真实飞书、模型或用户数据；LLM 适配器测试使用 `httpx.MockTransport` 和注入的 sleep，不会发出真实网络请求。飞书测试使用普通 dict 或离线构造的 SDK 事件对象，client、runtime、generator 和 executor 均通过 fake 注入，不启动真实长连接，也不访问飞书 API；执行器测试等待真实线程任务完成，但只执行短协程，不等待真实 AI。迁移测试覆盖 `0003`、`0005`、`0006` 与 `0007` 的升级、降级、再次升级、数据保留、唯一约束、CHECK 约束、`review_logs.session_id` 外键与索引，以及 `processed_events` 恢复字段和状态更新时间索引。事件恢复测试覆盖 payload/token 持久化、token 轮换、总尝试次数上限、崩溃后启动恢复和恢复提交失败后的安全状态。提醒调度器测试使用 fake scheduler，不启动后台线程。PR6 测试覆盖生产预检、SQLite 在线备份与保留策略、Dockerfile/Compose 静态约束、systemd 单元、部署文档必备章节以及 Git 忽略规则；备份测试只使用临时目录和临时数据库，不触碰 `data/study.db`。临时数据库文件在测试结束后清理。
 
 ## 构建
 
@@ -564,7 +568,7 @@ docker-compose.yml   migrate / api / worker 编排
 - `cards`：正反面、标签 JSON、来源摘录、置信度、状态、FSRS JSON、到期时间
 - `review_logs`：评分、复习时间、评分前后到期时间、可空 `session_id`（关联产生该评分的复习会话）
 - `review_sessions`：当前卡片、步骤（`awaiting_review`、`answer_revealed`、`awaiting_rating`）、版本号；每个用户最多一个活动会话
-- `processed_events`：事件 ID、状态（`processing`、`completed`、`failed`）、尝试次数、更新时间与最近错误类型
+- `processed_events`：事件 ID、状态（`processing`、`completed`、`failed`）、尝试次数、更新时间、最近错误类型、claim token 与原始消息 payload（完成或永久失败后清空）
 - `reminders`：用户、本地日期、提醒类型、发送时间
 
 `sources`、`cards` 均以 `(id, user_id)` 唯一，`cards.source_id` 与 `review_logs.card_id` 通过复合外键绑定到同一用户的来源与卡片，防止跨用户引用。`sources` 另有 `(user_id, external_message_id)` 唯一约束，`external_message_id` 为空时不参与去重。删除用户时，其来源、卡片、复习记录、会话和提醒按外键级联清理。
@@ -573,4 +577,4 @@ docker-compose.yml   migrate / api / worker 编排
 
 ## 后续阶段
 
-PR1–PR6 已完成基础设施、AI 卡片生成、FSRS 复习排期、飞书机器人、内容工作流、复习会话与每日提醒，以及 Docker Compose/systemd 部署、生产预检、SQLite 备份与运维文档。后续阶段计划实现群聊 @机器人、交互卡片按钮、事件 outbox/人工重放、管理页面和更完善的可观测性；当前仍只支持单机 SQLite 与单 worker 部署。
+PR1–PR7A 已完成基础设施、AI 卡片生成、FSRS 复习排期、飞书机器人、内容工作流、复习会话与每日提醒、Docker Compose/systemd 部署、生产预检、SQLite 备份与运维文档，以及带启动恢复的可恢复事件收件箱。后续阶段计划实现群聊 @机器人、交互卡片按钮、完整 outbox/自动重放、管理页面和更完善的可观测性；当前仍只支持单机 SQLite 与单 worker 部署。

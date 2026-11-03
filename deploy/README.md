@@ -96,7 +96,7 @@ docker compose restart api worker
 docker compose down
 ```
 
-`docker compose stop` 向 worker 发送 SIGTERM。worker CLI 在主线程安装 SIGTERM 处理器，首次收到信号时抛出内部 `WorkerShutdownRequested` 后依次停止 ReminderScheduler、关闭长连接、在 executor 事件循环内关闭 generator、关闭 executor 并释放数据库，正常停止返回退出码 0，不会触发 Docker 的失败重启；重复 SIGTERM 直接返回，不打断清理；`Ctrl+C` 返回 130，未预期异常返回 1。Compose 的 `stop_grace_period` 为 90 秒，为关闭流程留出时间。平台不支持 SIGTERM 时会安全跳过安装。
+`docker compose stop` 向 worker 发送 SIGTERM。worker CLI 在主线程安装 SIGTERM 处理器，首次收到信号时抛出内部 `WorkerShutdownRequested` 后依次停止 ReminderScheduler、关闭长连接、在 executor 事件循环内关闭 generator、关闭 executor 并释放数据库，正常停止返回退出码 0，不会触发 Docker 的失败重启；重复 SIGTERM 直接返回，不打断清理；`Ctrl+C` 返回 130，未预期异常返回 1。启动阶段会先恢复遗留事件，再启动 ReminderScheduler 和长连接；恢复失败时返回退出码 1，不会进入长连接循环。Compose 的 `stop_grace_period` 为 90 秒，为关闭流程留出时间。平台不支持 SIGTERM 时会安全跳过安装。
 
 SDK 以 `auto_reconnect=True` 创建，运行期断线由 SDK 自动重连。`WorkerShutdownRequested` 继承 `KeyboardInterrupt`，不会被 SDK 的 `except Exception` 捕获，asyncio 在后台 Task 边界重新抛出该异常，SIGTERM 仍按正常停止返回 0。只有 `ClientException` 等未处理的致命异常才以退出码 1 退出，由 Compose `restart: unless-stopped` 重新拉起。
 
@@ -243,6 +243,8 @@ sudo systemctl daemon-reload
 - `ReminderScheduler` 只在 worker 进程内创建，FastAPI 不启动 APScheduler。
 - 不支持 Serverless、无状态按需实例或自动水平扩容。
 - 停机时先让 worker 完成当前任务；Compose 的 `stop_grace_period` 为 90 秒，systemd 的 `TimeoutStopSec` 为 90 秒。
+- worker 启动时会在启动提醒调度器和长连接前恢复一次遗留的 `processing`/`failed` 事件。恢复失败会以固定的“事件恢复失败”启动错误退出，避免在状态不明时继续接收新事件。
+- 事件投递语义为 at-least-once：发送成功后、完成标记前崩溃时，恢复可能再次发送回复。重复回复是当前方案接受的代价；PR7A 不提供完整 outbox 或幂等键，也不能通过增加 worker 数量提高吞吐。
 - worker CLI 在主线程安装 SIGTERM 处理器，优雅关闭后返回退出码 0；`Ctrl+C` 返回 130；未预期异常返回 1。禁止在子线程中安装信号处理器。
 - SDK 客户端以 `auto_reconnect=True` 创建：运行期断线由 SDK 自动恢复；`WorkerShutdownRequested` 继承 `KeyboardInterrupt`，绕过 SDK 的 `except Exception`，asyncio 在 Task 边界重新抛出，停止信号不会被吞掉。
 

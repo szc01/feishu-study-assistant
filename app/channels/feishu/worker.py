@@ -212,6 +212,12 @@ def main(
             workflow=workflow,
             executor=executor,
         )
+        try:
+            recovered_count = handler.recover_pending_events()
+        except Exception as exc:
+            logger.error("飞书事件恢复失败 error_type=%s", type(exc).__name__)
+            raise FeishuWorkerError("事件恢复失败") from None
+        logger.info("飞书事件恢复完成 recovered=%s", recovered_count)
         reminder_service = ReminderService(database=database, sender=sender)
         reminder_scheduler = (reminder_scheduler_factory or ReminderScheduler)(
             reminder_service

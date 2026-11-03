@@ -352,6 +352,7 @@ class ProcessedEvent(Base):
             name="ck_processed_events_status",
         ),
         CheckConstraint("attempts >= 1", name="ck_processed_events_attempts"),
+        Index("ix_processed_events_status_updated_at", "status", "updated_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -376,6 +377,13 @@ class ProcessedEvent(Base):
         server_default=text("1"),
     )
     last_error_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    chat_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    chat_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    sender_open_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    sender_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    text: Mapped[str | None] = mapped_column(Text(), nullable=True)
     processed_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,

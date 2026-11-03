@@ -264,6 +264,14 @@ def test_head_migration_creates_expected_schema(
         "session_id"
     ]
 
+    processed_event_indexes = {
+        index["name"]: index
+        for index in inspector.get_indexes("processed_events")
+    }
+    assert processed_event_indexes["ix_processed_events_status_updated_at"][
+        "column_names"
+    ] == ["status", "updated_at"]
+
     session_indexes = {
         index["name"]: index for index in inspector.get_indexes("review_sessions")
     }
@@ -947,6 +955,121 @@ def test_0006_upgrade_downgrade_reupgrade_preserves_review_logs(
     revision, counts = _database_state(database_url)
     assert revision == "0006"
     assert counts["review_logs"] == 1
+
+
+def test_0007_upgrade_downgrade_reupgrade_preserves_processed_events(
+    sqlite_database: tuple[str, Path],
+    alembic_config: Config,
+) -> None:
+    database_url, _ = sqlite_database
+    command.upgrade(alembic_config, "0006")
+
+    event_id = "00000000-0000-0000-0000-000000000080"
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO processed_events "
+                    "(id, event_id, status, attempts, last_error_type) "
+                    "VALUES (:id, 'evt-legacy-recovery', 'failed', 2, 'RuntimeError')"
+                ),
+                {"id": event_id},
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(alembic_config, "0007")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0007"
+    assert counts["processed_events"] == 1
+
+    engine = create_engine_from_url(database_url)
+    try:
+        inspector = inspect(engine)
+        upgraded_columns = {
+            column["name"]: column
+            for column in inspector.get_columns("processed_events")
+        }
+        upgraded_indexes = {
+            index["name"]: index
+            for index in inspector.get_indexes("processed_events")
+        }
+        with engine.connect() as connection:
+            legacy_event = connection.execute(
+                text(
+                    "SELECT event_id, status, attempts, last_error_type, "
+                    "claim_token, message_id, chat_id, chat_type, "
+                    "sender_open_id, sender_type, text "
+                    "FROM processed_events"
+                )
+            ).one()
+    finally:
+        engine.dispose()
+
+    recovery_columns = {
+        "claim_token",
+        "message_id",
+        "chat_id",
+        "chat_type",
+        "sender_open_id",
+        "sender_type",
+        "text",
+    }
+    assert recovery_columns <= set(upgraded_columns)
+    assert all(upgraded_columns[name]["nullable"] is True for name in recovery_columns)
+    assert upgraded_indexes["ix_processed_events_status_updated_at"][
+        "column_names"
+    ] == ["status", "updated_at"]
+    assert legacy_event[:4] == ("evt-legacy-recovery", "failed", 2, "RuntimeError")
+    assert legacy_event[4:] == (None, None, None, None, None, None, None)
+
+    command.downgrade(alembic_config, "0006")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0006"
+    assert counts["processed_events"] == 1
+
+    engine = create_engine_from_url(database_url)
+    try:
+        inspector = inspect(engine)
+        downgraded_columns = {
+            column["name"] for column in inspector.get_columns("processed_events")
+        }
+        downgraded_indexes = {
+            index["name"] for index in inspector.get_indexes("processed_events")
+        }
+        with engine.connect() as connection:
+            legacy_event = connection.execute(
+                text(
+                    "SELECT event_id, status, attempts, last_error_type "
+                    "FROM processed_events"
+                )
+            ).one()
+    finally:
+        engine.dispose()
+
+    assert not recovery_columns & downgraded_columns
+    assert "ix_processed_events_status_updated_at" not in downgraded_indexes
+    assert legacy_event == ("evt-legacy-recovery", "failed", 2, "RuntimeError")
+
+    command.upgrade(alembic_config, "0007")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0007"
+    assert counts["processed_events"] == 1
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.connect() as connection:
+            claim_token = connection.execute(
+                text("SELECT claim_token FROM processed_events")
+            ).scalar_one()
+    finally:
+        engine.dispose()
+
+    assert claim_token is None
 
 
 def test_0004_only_one_open_source_per_user(database_engine: Engine) -> None:

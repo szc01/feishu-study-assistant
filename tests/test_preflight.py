@@ -57,7 +57,7 @@ def test_preflight_passes_with_complete_production_config(
     output = _output(capsys)
     assert "FAIL" not in output
     assert "OK 预检通过" in output
-    assert "OK 数据库架构 0006" in output
+    assert "OK 数据库架构 0007" in output
     assert "OK 数据库可写" in output
     assert _LLM_KEY not in output
     assert _FEISHU_SECRET not in output
@@ -81,7 +81,7 @@ def test_preflight_rejects_read_only_database_without_leaking_details(
 
     assert preflight.main([]) == 1
     output = _output(capsys)
-    assert "OK 数据库架构 0006" in output
+    assert "OK 数据库架构 0007" in output
     assert "FAIL 数据库不可写" in output
     assert raw_detail not in output
     assert database_path.as_posix() not in output
@@ -99,7 +99,7 @@ def test_preflight_fails_when_database_file_disappears_before_write_check(
     monkeypatch.setattr(
         preflight,
         "_check_database_schema",
-        lambda url: (True, "数据库架构 0006"),
+        lambda url: (True, "数据库架构 0007"),
     )
     database_path.unlink()
 

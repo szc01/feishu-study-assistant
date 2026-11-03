@@ -305,6 +305,94 @@ def test_main_constructs_handler_and_closes_everything_in_order(
     assert "worker-secret" not in caplog.text
 
 
+def test_main_recovers_pending_events_before_scheduler_and_runtime(
+    migrated_database: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    order: list[str] = []
+    runtime = FakeRuntime(order=order)
+    generator = FakeGenerator(order=order)
+    executor = FakeExecutor(order=order)
+    scheduler = FakeScheduler(order=order)
+    recovery_limits: list[int] = []
+
+    def fake_recover(self: FeishuMessageHandler, *, limit: int = 50) -> int:
+        recovery_limits.append(limit)
+        order.append("recovery")
+        return 2
+
+    def runtime_factory(
+        handler: FeishuMessageHandler,
+        resolved: Settings,
+    ) -> FakeRuntime:
+        order.append("runtime-factory")
+        return runtime
+
+    monkeypatch.setattr(FeishuMessageHandler, "recover_pending_events", fake_recover)
+
+    with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
+        main(
+            settings,
+            runtime_factory=runtime_factory,
+            generator_factory=lambda resolved: generator,
+            executor_factory=lambda: executor,
+            reminder_scheduler_factory=lambda service: scheduler,
+        )
+
+    assert recovery_limits == [50]
+    assert order[:4] == [
+        "recovery",
+        "runtime-factory",
+        "scheduler-start",
+        "runtime-start",
+    ]
+    assert scheduler.started == 1
+    assert runtime.started == 1
+    assert "飞书事件恢复完成 recovered=2" in caplog.text
+
+
+def test_main_wraps_recovery_failure_without_leaking_details(
+    migrated_database: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    runtime = FakeRuntime()
+    generator = FakeGenerator()
+    executor = FakeExecutor()
+    scheduler = FakeScheduler()
+
+    def fail_recover(self: FeishuMessageHandler, *, limit: int = 50) -> int:
+        raise RuntimeError("SECRET-RECOVERY-SQL-AND-MESSAGE")
+
+    monkeypatch.setattr(FeishuMessageHandler, "recover_pending_events", fail_recover)
+
+    with (
+        caplog.at_level(logging.ERROR, logger="app.channels.feishu.worker"),
+        pytest.raises(FeishuWorkerError, match="事件恢复失败"),
+    ):
+        main(
+            settings,
+            runtime_factory=lambda handler, resolved: runtime,
+            generator_factory=lambda resolved: generator,
+            executor_factory=lambda: executor,
+            reminder_scheduler_factory=lambda service: scheduler,
+        )
+
+    assert runtime.started == 0
+    assert runtime.closed == 0
+    assert scheduler.started == 0
+    assert scheduler.stopped == 0
+    assert generator.closed == 1
+    assert executor.closed == 1
+    assert "RuntimeError" in caplog.text
+    assert "SECRET-RECOVERY-SQL-AND-MESSAGE" not in caplog.text
+
+
 def test_generator_generate_and_close_share_executor_thread_and_loop() -> None:
     executor = AsyncWorkflowExecutor()
     generator = LoopAwareGenerator()
