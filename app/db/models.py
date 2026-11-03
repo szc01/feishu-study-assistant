@@ -100,6 +100,13 @@ class Source(Base):
             "status IN ('pending', 'drafted', 'accepted', 'discarded', 'failed')",
             name="ck_sources_status",
         ),
+        Index(
+            "uq_sources_one_open_per_user",
+            "user_id",
+            unique=True,
+            sqlite_where=text("status IN ('pending', 'drafted')"),
+            postgresql_where=text("status IN ('pending', 'drafted')"),
+        ),
         Index("ix_sources_user_id_created_at", "user_id", "created_at"),
     )
 

@@ -202,6 +202,10 @@ def test_head_migration_creates_expected_schema(
         "user_id",
         "created_at",
     ]
+    assert source_indexes["uq_sources_one_open_per_user"]["unique"] == 1
+    assert source_indexes["uq_sources_one_open_per_user"]["column_names"] == [
+        "user_id"
+    ]
 
     source_uniques = {
         constraint["name"]: constraint
@@ -261,6 +265,12 @@ def test_head_migration_creates_expected_schema(
                 "WHERE type = 'index' AND name = 'uq_review_sessions_active_user'"
             )
         ).scalar_one()
+        open_source_index_sql = connection.execute(
+            text(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type = 'index' AND name = 'uq_sources_one_open_per_user'"
+            )
+        ).scalar_one()
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
 
     assert version == alembic_head
@@ -278,6 +288,7 @@ def test_head_migration_creates_expected_schema(
     assert "uq_users_channel_external_id" in table_sql["users"]
     assert "uq_sources_user_id_external_message_id" in table_sql["sources"]
     assert "WHERE status = 'active'" in index_sql
+    assert "WHERE status IN ('pending', 'drafted')" in open_source_index_sql
 
 
 def test_migration_repeat_is_safe_and_preserves_data(
@@ -412,7 +423,6 @@ def test_0002_upgrade_and_downgrade_preserve_data(
 def test_0003_upgrade_and_downgrade_preserve_data(
     sqlite_database: tuple[str, Path],
     alembic_config: Config,
-    alembic_head: str,
 ) -> None:
     database_url, _ = sqlite_database
     command.upgrade(alembic_config, "0002")
@@ -423,10 +433,10 @@ def test_0003_upgrade_and_downgrade_preserve_data(
     finally:
         engine.dispose()
 
-    command.upgrade(alembic_config, alembic_head)
+    command.upgrade(alembic_config, "0003")
 
     revision, counts = _database_state(database_url)
-    assert revision == alembic_head
+    assert revision == "0003"
     assert counts == {
         "users": 1,
         "sources": 1,
@@ -512,10 +522,10 @@ def test_0003_upgrade_and_downgrade_preserve_data(
     assert source == ("迁移保留内容", "accepted")
     assert event == "evt-legacy"
 
-    command.upgrade(alembic_config, alembic_head)
+    command.upgrade(alembic_config, "0003")
 
     revision, counts = _database_state(database_url)
-    assert revision == alembic_head
+    assert revision == "0003"
     assert counts == {
         "users": 1,
         "sources": 1,
@@ -530,7 +540,6 @@ def test_0003_upgrade_and_downgrade_preserve_data(
 def test_0003_downgrade_converts_discarded_source_to_failed(
     sqlite_database: tuple[str, Path],
     alembic_config: Config,
-    alembic_head: str,
 ) -> None:
     database_url, _ = sqlite_database
     command.upgrade(alembic_config, "0002")
@@ -541,7 +550,7 @@ def test_0003_downgrade_converts_discarded_source_to_failed(
     finally:
         engine.dispose()
 
-    command.upgrade(alembic_config, alembic_head)
+    command.upgrade(alembic_config, "0003")
 
     engine = create_engine_from_url(database_url)
     try:
@@ -563,7 +572,7 @@ def test_0003_downgrade_converts_discarded_source_to_failed(
 
     assert source == ("迁移保留内容", "failed")
 
-    command.upgrade(alembic_config, alembic_head)
+    command.upgrade(alembic_config, "0003")
 
     engine = create_engine_from_url(database_url)
     try:
@@ -577,6 +586,221 @@ def test_0003_downgrade_converts_discarded_source_to_failed(
     assert source == ("迁移保留内容", "failed")
 
 
+def test_0004_upgrade_and_downgrade_preserve_data(
+    sqlite_database: tuple[str, Path],
+    alembic_config: Config,
+) -> None:
+    database_url, _ = sqlite_database
+    command.upgrade(alembic_config, "0003")
+
+    engine = create_engine_from_url(database_url)
+    try:
+        _seed_legacy_rows(engine)
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE sources SET status = 'pending'"))
+    finally:
+        engine.dispose()
+
+    command.upgrade(alembic_config, "0004")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0004"
+    assert counts == {
+        "users": 1,
+        "sources": 1,
+        "cards": 1,
+        "review_logs": 1,
+        "review_sessions": 1,
+        "reminders": 1,
+        "processed_events": 1,
+    }
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.connect() as connection:
+            index_sql = connection.execute(
+                text(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'index' AND name = 'uq_sources_one_open_per_user'"
+                )
+            ).scalar_one()
+            source = connection.execute(
+                text("SELECT content, status FROM sources")
+            ).one()
+    finally:
+        engine.dispose()
+
+    assert "WHERE status IN ('pending', 'drafted')" in index_sql
+    assert source == ("迁移保留内容", "pending")
+
+    command.downgrade(alembic_config, "0003")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0003"
+    assert counts["sources"] == 1
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.connect() as connection:
+            index_exists = connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM sqlite_master "
+                    "WHERE type = 'index' AND name = 'uq_sources_one_open_per_user'"
+                )
+            ).scalar_one()
+            source = connection.execute(
+                text("SELECT content, status FROM sources")
+            ).one()
+    finally:
+        engine.dispose()
+
+    assert index_exists == 0
+    assert source == ("迁移保留内容", "pending")
+
+    command.upgrade(alembic_config, "0004")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0004"
+    assert counts["sources"] == 1
+
+
+def test_0004_upgrade_fails_on_conflicting_open_sources(
+    sqlite_database: tuple[str, Path],
+    alembic_config: Config,
+) -> None:
+    database_url, _ = sqlite_database
+    command.upgrade(alembic_config, "0003")
+
+    engine = create_engine_from_url(database_url)
+    try:
+        _seed_legacy_rows(engine)
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE sources SET status = 'pending'"))
+            connection.execute(
+                text(
+                    "INSERT INTO sources (id, user_id, content, status) "
+                    "VALUES (:id, :user_id, :content, 'drafted')"
+                ),
+                {
+                    "id": "00000000-0000-0000-0000-0000000000a1",
+                    "user_id": _LEGACY_USER_ID,
+                    "content": "第二条未处理内容",
+                },
+            )
+    finally:
+        engine.dispose()
+
+    with pytest.raises(IntegrityError):
+        command.upgrade(alembic_config, "0004")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0003"
+    assert counts["sources"] == 2
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.connect() as connection:
+            statuses = set(
+                connection.execute(text("SELECT status FROM sources")).scalars().all()
+            )
+    finally:
+        engine.dispose()
+
+    assert statuses == {"pending", "drafted"}
+
+
+def test_0004_only_one_open_source_per_user(database_engine: Engine) -> None:
+    with Session(database_engine) as session:
+        first_user = _add_user(session, "ou_open_first")
+        second_user = _add_user(session, "ou_open_second")
+        session.commit()
+        first_user_id = first_user.id
+        second_user_id = second_user.id
+
+    insert_sql = text(
+        "INSERT INTO sources (id, user_id, content, status) "
+        "VALUES (:id, :user_id, :content, :status)"
+    )
+    with database_engine.begin() as connection:
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-0000000000b1",
+                "user_id": first_user_id,
+                "content": "第一个 pending",
+                "status": "pending",
+            },
+        )
+
+    with pytest.raises(IntegrityError), database_engine.begin() as connection:
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-0000000000b2",
+                "user_id": first_user_id,
+                "content": "第二个 drafted",
+                "status": "drafted",
+            },
+        )
+
+    with database_engine.begin() as connection:
+        for source_id, status in (
+            ("00000000-0000-0000-0000-0000000000b3", "failed"),
+            ("00000000-0000-0000-0000-0000000000b4", "accepted"),
+            ("00000000-0000-0000-0000-0000000000b5", "discarded"),
+        ):
+            connection.execute(
+                insert_sql,
+                {
+                    "id": source_id,
+                    "user_id": first_user_id,
+                    "content": f"非开放状态 {status}",
+                    "status": status,
+                },
+            )
+        connection.execute(
+            text("UPDATE sources SET status = 'failed' WHERE id = :id"),
+            {"id": "00000000-0000-0000-0000-0000000000b1"},
+        )
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-0000000000b6",
+                "user_id": first_user_id,
+                "content": "释放后可创建",
+                "status": "pending",
+            },
+        )
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-0000000000b7",
+                "user_id": second_user_id,
+                "content": "其他用户不受影响",
+                "status": "drafted",
+            },
+        )
+
+    with database_engine.connect() as connection:
+        first_user_open = connection.execute(
+            text(
+                "SELECT COUNT(*) FROM sources "
+                "WHERE user_id = :user_id AND status IN ('pending', 'drafted')"
+            ),
+            {"user_id": first_user_id},
+        ).scalar_one()
+        second_user_open = connection.execute(
+            text(
+                "SELECT COUNT(*) FROM sources "
+                "WHERE user_id = :user_id AND status IN ('pending', 'drafted')"
+            ),
+            {"user_id": second_user_id},
+        ).scalar_one()
+
+    assert first_user_open == 1
+    assert second_user_open == 1
+
+
 def test_0003_source_message_id_unique_per_user(database_engine: Engine) -> None:
     with Session(database_engine) as session:
         first_user = _add_user(session, "ou_unique_first")
@@ -586,8 +810,8 @@ def test_0003_source_message_id_unique_per_user(database_engine: Engine) -> None
         second_user_id = second_user.id
 
     insert_sql = text(
-        "INSERT INTO sources (id, user_id, external_message_id, content) "
-        "VALUES (:id, :user_id, :external_message_id, :content)"
+        "INSERT INTO sources (id, user_id, external_message_id, content, status) "
+        "VALUES (:id, :user_id, :external_message_id, :content, :status)"
     )
     with database_engine.begin() as connection:
         connection.execute(
@@ -597,6 +821,7 @@ def test_0003_source_message_id_unique_per_user(database_engine: Engine) -> None
                 "user_id": first_user_id,
                 "external_message_id": "om_shared",
                 "content": "第一条",
+                "status": "accepted",
             },
         )
         connection.execute(
@@ -606,6 +831,7 @@ def test_0003_source_message_id_unique_per_user(database_engine: Engine) -> None
                 "user_id": first_user_id,
                 "external_message_id": None,
                 "content": "无消息 ID 一",
+                "status": "failed",
             },
         )
         connection.execute(
@@ -615,6 +841,7 @@ def test_0003_source_message_id_unique_per_user(database_engine: Engine) -> None
                 "user_id": first_user_id,
                 "external_message_id": None,
                 "content": "无消息 ID 二",
+                "status": "discarded",
             },
         )
         connection.execute(
@@ -624,6 +851,7 @@ def test_0003_source_message_id_unique_per_user(database_engine: Engine) -> None
                 "user_id": second_user_id,
                 "external_message_id": "om_shared",
                 "content": "其他用户",
+                "status": "accepted",
             },
         )
 
@@ -635,6 +863,7 @@ def test_0003_source_message_id_unique_per_user(database_engine: Engine) -> None
                 "user_id": first_user_id,
                 "external_message_id": "om_shared",
                 "content": "重复消息",
+                "status": "failed",
             },
         )
 

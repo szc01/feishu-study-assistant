@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import Engine, func, select
+from sqlalchemy.orm import Session
 
 from app.channels.base import OutgoingCard, OutgoingText
 from app.channels.feishu.cards import HELP_CARD_TITLE
@@ -21,6 +22,7 @@ from app.services.study_workflow import (
     ALREADY_ACCEPTED_TEXT,
     ALREADY_DISCARDED_TEXT,
     CONTENT_TOO_LONG_TEXT,
+    DISCARD_ACTIVE_CARDS_TEXT,
     DISCARDED_TEXT,
     EMPTY_CONTENT_TEXT,
     GENERATION_FAILED_TEXT,
@@ -377,6 +379,34 @@ async def test_second_content_while_draft_pending_is_rejected(
 
 
 @pytest.mark.asyncio
+async def test_failed_message_retry_conflicts_with_another_drafted_source(
+    workflow: StudyWorkflowService,
+    generator: FakeGenerator,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    generator.error = RuntimeError("first generation failed")
+    failed = await _send(workflow, user_id, message_id="om_a", text="第一段内容")
+    assert failed == OutgoingText(text=GENERATION_FAILED_TEXT)
+
+    generator.error = None
+    drafted = await _send(workflow, user_id, message_id="om_b", text=SOURCE_TEXT)
+    assert isinstance(drafted, OutgoingCard)
+    request_count = len(generator.requests)
+
+    retried = await _send(workflow, user_id, message_id="om_a", text="第一段内容")
+
+    assert retried == OutgoingText(text=PENDING_DRAFT_CONFLICT_TEXT)
+    assert len(generator.requests) == request_count
+    sources = _sources(database, user_id)
+    assert len(sources) == 2
+    first = next(source for source in sources if source.external_message_id == "om_a")
+    second = next(source for source in sources if source.external_message_id == "om_b")
+    assert first.status is SourceStatus.FAILED
+    assert second.status is SourceStatus.DRAFTED
+
+
+@pytest.mark.asyncio
 async def test_new_content_is_allowed_after_accept(
     workflow: StudyWorkflowService,
     generator: FakeGenerator,
@@ -478,6 +508,88 @@ async def test_accept_activates_all_drafts_and_marks_source_accepted(
 
 
 @pytest.mark.asyncio
+async def test_accept_commit_failure_rolls_back_cards_and_source(
+    workflow: StudyWorkflowService,
+    generator: FakeGenerator,
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = _user(database)
+    generator.cards = [_draft("第一张"), _draft("第二张")]
+    await _send(workflow, user_id)
+
+    def failing_commit(session: Session) -> None:
+        raise RuntimeError("forced accept commit failure")
+
+    monkeypatch.setattr(Session, "commit", failing_commit)
+
+    content = await _send(workflow, user_id, text="/accept")
+
+    assert content == OutgoingText(text="草稿激活失败，请稍后重试。")
+    sources = _sources(database, user_id)
+    assert sources[0].status is SourceStatus.DRAFTED
+    cards = _cards(database, user_id)
+    assert all(card.status is CardStatus.DRAFT for card in cards)
+    assert all(card.fsrs is None for card in cards)
+    assert all(card.due_at is None for card in cards)
+
+
+@pytest.mark.asyncio
+async def test_accept_commits_active_cards_and_source_together(
+    workflow: StudyWorkflowService,
+    generator: FakeGenerator,
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = _user(database)
+    generator.cards = [_draft("第一张"), _draft("第二张")]
+    await _send(workflow, user_id)
+    commit_calls: list[bool] = []
+    original_commit = Session.commit
+
+    def recording_commit(session: Session) -> None:
+        commit_calls.append(True)
+        original_commit(session)
+
+    monkeypatch.setattr(Session, "commit", recording_commit)
+
+    content = await _send(workflow, user_id, text="/accept")
+
+    assert isinstance(content, OutgoingText)
+    assert "已激活 2 张卡片" in content.text
+    assert commit_calls == [True]
+    assert _sources(database, user_id)[0].status is SourceStatus.ACCEPTED
+    assert all(
+        card.status is CardStatus.ACTIVE for card in _cards(database, user_id)
+    )
+
+
+@pytest.mark.asyncio
+async def test_accept_rejects_source_with_only_deleted_cards(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    source_id = _add_source(
+        database,
+        user_id=user_id,
+        message_id="om_deleted",
+        status=SourceStatus.DRAFTED,
+    )
+    _add_card(
+        database,
+        user_id=user_id,
+        source_id=source_id,
+        status=CardStatus.DELETED,
+    )
+
+    content = await _send(workflow, user_id, text="/accept")
+
+    assert content == OutgoingText(text=NO_ACCEPTABLE_DRAFT_TEXT)
+    assert _sources(database, user_id)[0].status is SourceStatus.DRAFTED
+
+
+@pytest.mark.asyncio
 async def test_accept_is_idempotent(
     workflow: StudyWorkflowService,
     generator: FakeGenerator,
@@ -558,6 +670,35 @@ async def test_discard_deletes_drafts_and_marks_source_discarded(
     assert all(card.status is CardStatus.DELETED for card in cards)
     assert all(card.fsrs is None for card in cards)
     assert all(card.due_at is None for card in cards)
+
+
+@pytest.mark.asyncio
+async def test_discard_rejects_source_with_active_cards(
+    workflow: StudyWorkflowService,
+    generator: FakeGenerator,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    generator.cards = [_draft("第一张"), _draft("第二张")]
+    await _send(workflow, user_id)
+    cards = _cards(database, user_id)
+    active_card_id = cards[0].id
+    review_service = ReviewService()
+    with database.session() as session:
+        review_service.activate_card(session, card_id=active_card_id, user_id=user_id)
+
+    content = await _send(workflow, user_id, text="/discard")
+
+    assert content == OutgoingText(text=DISCARD_ACTIVE_CARDS_TEXT)
+    stored_source = _sources(database, user_id)[0]
+    assert stored_source.status is SourceStatus.DRAFTED
+    stored_cards = _cards(database, user_id)
+    active_card = next(card for card in stored_cards if card.id == active_card_id)
+    draft_card = next(card for card in stored_cards if card.id != active_card_id)
+    assert active_card.status is CardStatus.ACTIVE
+    assert active_card.fsrs is not None
+    assert active_card.due_at is not None
+    assert draft_card.status is CardStatus.DRAFT
 
 
 @pytest.mark.asyncio

@@ -39,6 +39,7 @@ ALREADY_DISCARDED_TEXT = "这条消息的草稿已丢弃。"
 NO_PENDING_TEXT = "当前没有草稿。发送学习内容即可生成卡片草稿。"
 NO_ACCEPTABLE_DRAFT_TEXT = "当前没有可接受的草稿。发送学习内容生成卡片草稿。"
 NO_DRAFT_TO_DISCARD_TEXT = "当前没有可丢弃的草稿。"
+DISCARD_ACTIVE_CARDS_TEXT = "该草稿已有部分卡片激活，请发送 /accept 完成激活。"
 ACCEPTED_TEXT = "已激活 {count} 张卡片。发送 /review 开始复习（复习功能将在后续版本提供）。"
 DISCARDED_TEXT = "当前草稿已丢弃。"
 
@@ -90,6 +91,8 @@ class StudyWorkflowService:
 
         source = self._create_source(user_id, message_id, text)
         if source is None:
+            if self._find_pending_or_drafted_source(user_id) is not None:
+                return OutgoingText(text=PENDING_DRAFT_CONFLICT_TEXT)
             return OutgoingText(text=GENERATION_FAILED_TEXT)
         if source.external_message_id != message_id:
             return await self._handle_existing_source(source, user_id)
@@ -100,6 +103,11 @@ class StudyWorkflowService:
         source: Source,
         user_id: str,
     ) -> OutgoingContent:
+        if (
+            source.status in {SourceStatus.PENDING, SourceStatus.FAILED}
+            and self._find_other_open_source(user_id, source.id) is not None
+        ):
+            return OutgoingText(text=PENDING_DRAFT_CONFLICT_TEXT)
         if source.status is SourceStatus.ACCEPTED:
             return OutgoingText(text=ALREADY_ACCEPTED_TEXT)
         if source.status is SourceStatus.DISCARDED:
@@ -122,6 +130,8 @@ class StudyWorkflowService:
             return OutgoingText(text=ALREADY_ACCEPTED_TEXT)
         if source.status is SourceStatus.DISCARDED:
             return OutgoingText(text=ALREADY_DISCARDED_TEXT)
+        if self._find_other_open_source(user_id, source.id) is not None:
+            return OutgoingText(text=PENDING_DRAFT_CONFLICT_TEXT)
 
         try:
             request = GenerateCardsRequest(
@@ -152,6 +162,11 @@ class StudyWorkflowService:
                     return OutgoingText(text=ALREADY_ACCEPTED_TEXT)
                 if stored.status is SourceStatus.DISCARDED:
                     return OutgoingText(text=ALREADY_DISCARDED_TEXT)
+                if (
+                    self._select_other_open_source(session, user_id, stored.id)
+                    is not None
+                ):
+                    return OutgoingText(text=PENDING_DRAFT_CONFLICT_TEXT)
 
                 now = self._now()
                 session.execute(
@@ -231,6 +246,7 @@ class StudyWorkflowService:
                 select(Card.id).where(
                     Card.user_id == user_id,
                     Card.source_id == source.id,
+                    Card.status.in_([CardStatus.DRAFT, CardStatus.ACTIVE]),
                 )
             )
             if has_cards is None:
@@ -243,6 +259,7 @@ class StudyWorkflowService:
                     source_id=source.id,
                     user_id=user_id,
                     now=now,
+                    commit=False,
                 )
                 source.status = SourceStatus.ACCEPTED
                 source.updated_at = now
@@ -258,6 +275,17 @@ class StudyWorkflowService:
             source = self._select_latest_drafted_source(session, user_id)
             if source is None:
                 return OutgoingText(text=NO_DRAFT_TO_DISCARD_TEXT)
+            has_active = session.scalar(
+                select(Card.id)
+                .where(
+                    Card.user_id == user_id,
+                    Card.source_id == source.id,
+                    Card.status == CardStatus.ACTIVE,
+                )
+                .limit(1)
+            )
+            if has_active is not None:
+                return OutgoingText(text=DISCARD_ACTIVE_CARDS_TEXT)
 
             now = self._now()
             try:
@@ -349,6 +377,28 @@ class StudyWorkflowService:
                 .order_by(Source.created_at.desc(), Source.id.desc())
                 .limit(1)
             )
+
+    def _find_other_open_source(self, user_id: str, source_id: str) -> str | None:
+        with self._database.session() as session:
+            return self._select_other_open_source(session, user_id, source_id)
+
+    @staticmethod
+    def _select_other_open_source(
+        session: Session,
+        user_id: str,
+        source_id: str,
+    ) -> str | None:
+        return session.scalar(
+            select(Source.id)
+            .where(
+                Source.user_id == user_id,
+                Source.id != source_id,
+                Source.status.in_(
+                    [SourceStatus.PENDING, SourceStatus.DRAFTED]
+                ),
+            )
+            .limit(1)
+        )
 
     def _get_source(self, source_id: str, user_id: str) -> Source | None:
         with self._database.session() as session:

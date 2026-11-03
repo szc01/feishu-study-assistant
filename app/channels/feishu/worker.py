@@ -25,6 +25,8 @@ from app.services.study_workflow import StudyWorkflowService
 
 logger = logging.getLogger("app.channels.feishu.worker")
 
+_GENERATOR_CLOSE_TIMEOUT = 10.0
+
 
 class FeishuRuntime(Protocol):
     def start(self) -> None: ...
@@ -82,7 +84,7 @@ def dispatch_message_event(payload: object, handler: FeishuMessageHandler) -> No
             type(exc).__name__,
         )
         return
-    logger.info("飞书事件处理完成 event_id=%s", message.event_id)
+    logger.info("飞书事件已入队 event_id=%s", message.event_id)
 
 
 def build_event_dispatcher(handler: FeishuMessageHandler) -> Any:
@@ -172,8 +174,8 @@ def main(
             logger.info("飞书 worker 收到中断信号，准备关闭")
     finally:
         _close_runtime(runtime)
+        _close_generator(generator, executor)
         _close_executor(executor)
-        _close_generator(generator)
         _close_database(database)
     logger.info("飞书 worker 已关闭")
 
@@ -196,9 +198,30 @@ def _close_executor(executor: WorkflowExecutor | None) -> None:
         logger.warning("工作流执行器关闭失败 error_type=%s", type(exc).__name__)
 
 
-def _close_generator(generator: CardGenerator | None) -> None:
+def _close_generator(
+    generator: CardGenerator | None,
+    executor: WorkflowExecutor | None,
+) -> None:
     if generator is None:
         return
+    if executor is not None:
+        try:
+            close_future = executor.submit(generator.close())
+        except Exception as exc:
+            logger.warning(
+                "卡片生成器关闭提交失败 error_type=%s", type(exc).__name__
+            )
+            _close_generator_with_asyncio(generator)
+            return
+        try:
+            close_future.result(timeout=_GENERATOR_CLOSE_TIMEOUT)
+        except Exception as exc:
+            logger.warning("卡片生成器关闭失败 error_type=%s", type(exc).__name__)
+        return
+    _close_generator_with_asyncio(generator)
+
+
+def _close_generator_with_asyncio(generator: CardGenerator) -> None:
     try:
         asyncio.run(generator.close())
     except Exception as exc:

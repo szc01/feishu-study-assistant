@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,9 +17,11 @@ from lark_oapi.core.enum import LogLevel
 
 from app.channels.base import OutgoingText
 from app.channels.feishu.errors import FeishuWorkerError
+from app.channels.feishu.executor import AsyncWorkflowExecutor
 from app.channels.feishu.handler import FeishuMessageHandler
 from app.channels.feishu.worker import (
     LarkLongConnectionRuntime,
+    _close_generator,
     create_long_connection_runtime,
     dispatch_message_event,
     main,
@@ -104,14 +109,40 @@ class FakeGenerator:
             raise self.close_error
 
 
+class LoopAwareGenerator:
+    def __init__(self) -> None:
+        self.generate_thread: int | None = None
+        self.generate_loop: asyncio.AbstractEventLoop | None = None
+        self.close_thread: int | None = None
+        self.close_loop: asyncio.AbstractEventLoop | None = None
+        self.closed = 0
+
+    async def generate(self, request: Any) -> None:
+        del request
+        self.generate_thread = threading.get_ident()
+        self.generate_loop = asyncio.get_running_loop()
+
+    async def close(self) -> None:
+        self.closed += 1
+        self.close_thread = threading.get_ident()
+        self.close_loop = asyncio.get_running_loop()
+
+
 @dataclass
 class FakeExecutor:
     order: list[str] | None = None
     close_error: BaseException | None = None
     closed: int = 0
 
-    def submit(self, coro: Any) -> Any:
-        raise AssertionError("submit must not be called in worker lifecycle tests")
+    def submit(self, coro: Any) -> Future[None]:
+        future: Future[None] = Future()
+        try:
+            asyncio.run(coro)
+        except Exception as exc:
+            future.set_exception(exc)
+        else:
+            future.set_result(None)
+        return future
 
     def close(self) -> None:
         self.closed += 1
@@ -210,10 +241,46 @@ def test_main_constructs_handler_and_closes_everything_in_order(
     assert runtime.closed == 1
     assert generator.closed == 1
     assert executor.closed == 1
-    assert order == ["runtime", "executor", "generator", "database"]
+    assert order == ["runtime", "generator", "executor", "database"]
     assert "飞书 worker 启动" in caplog.text
     assert "飞书 worker 已关闭" in caplog.text
     assert "worker-secret" not in caplog.text
+
+
+def test_generator_generate_and_close_share_executor_thread_and_loop() -> None:
+    executor = AsyncWorkflowExecutor()
+    generator = LoopAwareGenerator()
+    try:
+        executor.submit(generator.generate(None)).result(timeout=5.0)
+        _close_generator(generator, executor)
+    finally:
+        executor.close()
+
+    assert generator.generate_thread == generator.close_thread
+    assert generator.generate_thread != threading.get_ident()
+    assert generator.generate_loop is generator.close_loop
+    assert generator.closed == 1
+
+
+class FailingSubmitExecutor:
+    def submit(self, coro: Any) -> Future[None]:
+        coro.close()
+        raise RuntimeError("executor submit failed")
+
+    def close(self) -> None:
+        pass
+
+
+def test_generator_close_falls_back_when_executor_submit_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    generator = FakeGenerator()
+
+    with caplog.at_level(logging.WARNING, logger="app.channels.feishu.worker"):
+        _close_generator(generator, FailingSubmitExecutor())
+
+    assert generator.closed == 1
+    assert "RuntimeError" in caplog.text
 
 
 def test_main_closes_runtime_after_keyboard_interrupt(
@@ -392,7 +459,7 @@ def test_close_failure_does_not_block_other_resources(
             executor_factory=lambda: executor,
         )
 
-    assert order == ["runtime", "executor", "generator", "database"]
+    assert order == ["runtime", "generator", "executor", "database"]
     assert "RuntimeError" in caplog.text
     assert "RAW-RUNTIME-DETAIL" not in caplog.text
 
@@ -424,8 +491,9 @@ def test_generator_close_failure_does_not_block_database_dispose(
             executor_factory=lambda: FakeExecutor(order=order),
         )
 
-    assert order == ["runtime", "executor", "generator", "database"]
+    assert order == ["runtime", "generator", "executor", "database"]
     assert disposed == [True]
+    assert generator.closed == 1
     assert "RAW-GENERATOR-DETAIL" not in caplog.text
 
 
@@ -455,7 +523,7 @@ def test_executor_close_failure_does_not_block_generator_or_database(
         executor_factory=lambda: executor,
     )
 
-    assert order == ["runtime", "executor", "generator", "database"]
+    assert order == ["runtime", "generator", "executor", "database"]
     assert generator.closed == 1
     assert disposed == [True]
 
@@ -606,7 +674,7 @@ def test_dispatch_logs_error_type_without_message_body(
     assert "secret exception detail" not in caplog.text
 
 
-def test_dispatch_logs_successful_event_id(
+def test_dispatch_logs_successful_enqueue_without_completion(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     handler = FakeHandler()
@@ -615,6 +683,8 @@ def test_dispatch_logs_successful_event_id(
         dispatch_message_event(_payload(), handler)
 
     assert "evt-1" in caplog.text
+    assert "飞书事件已入队" in caplog.text
+    assert "飞书事件处理完成" not in caplog.text
     assert "/ping" not in caplog.text
 
 

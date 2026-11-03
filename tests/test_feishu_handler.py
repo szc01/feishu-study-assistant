@@ -230,6 +230,17 @@ def test_ping_replies_and_persists_user_and_completed_event(
     assert event.last_error_type is None
 
 
+def test_completion_logged_after_event_is_marked_completed(
+    handler: FeishuMessageHandler,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.INFO, logger="app.channels.feishu.handler"):
+        handler.handle(_message(text="/ping"))
+
+    assert "飞书事件处理完成" in caplog.text
+    assert "evt-1" in caplog.text
+
+
 def test_help_replies_with_card(
     handler: FeishuMessageHandler,
     sender: RecordingSender,

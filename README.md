@@ -61,7 +61,9 @@ mkdir -p data
 alembic upgrade head
 ```
 
-迁移必须在部署流程中显式执行，应用启动时不会自动迁移。`alembic upgrade head` 可重复执行，已应用的迁移不会重复写入。当前包含 `0001`（初始结构）、`0002`（用户一致性、状态约束与表结构加固）和 `0003`（内容工作流）；`0002` 与 `0003` 使用 SQLite batch 模式重建表，均可降级到上一版本。`0003` 为来源增加 `external_message_id` 与 `(user_id, external_message_id)` 唯一约束，为卡片增加 `source_quote`、`confidence`，为事件表增加 `status`、`attempts`、`updated_at`、`last_error_type`；升级时已有事件视为 `completed`，已有来源的消息 ID 与已有卡片的摘录、置信度均为空。降级到 `0002` 时 `discarded` 来源会归一为 `failed`，其余数据保留。
+迁移必须在部署流程中显式执行，应用启动时不会自动迁移。`alembic upgrade head` 可重复执行，已应用的迁移不会重复写入。当前包含 `0001`（初始结构）、`0002`（用户一致性、状态约束与表结构加固）、`0003`（内容工作流）和 `0004`（单用户单 open source）；`0002` 与 `0003` 使用 SQLite batch 模式重建表，均可降级到上一版本。`0003` 为来源增加 `external_message_id` 与 `(user_id, external_message_id)` 唯一约束，为卡片增加 `source_quote`、`confidence`，为事件表增加 `status`、`attempts`、`updated_at`、`last_error_type`；升级时已有事件视为 `completed`，已有来源的消息 ID 与已有卡片的摘录、置信度均为空。降级到 `0002` 时 `discarded` 来源会归一为 `failed`，其余数据保留。
+
+`0004` 增加部分唯一索引 `uq_sources_one_open_per_user ON sources(user_id) WHERE status IN ('pending', 'drafted')`，同一用户最多只能有一条 `pending` 或 `drafted` 来源，`failed`、`accepted`、`discarded` 不占用该约束。升级前如果同一用户已存在多条 open source，`0004` 会因唯一约束失败并保持原 revision，不会删除或静默修改任何数据；需要手动把多余来源改为终态（或只保留一条）后重新执行 `alembic upgrade head`。降级 `0004` 到 `0003` 只删除该索引，保留全部数据。
 
 ```bash
 alembic current
@@ -116,7 +118,7 @@ FSRS 内部 `card_id` 由卡片 UUID 确定性转换（`UUID(card_uuid).int`）�
 `app/services/review_service.py` 提供三个操作，全部由调用方传入 SQLAlchemy `Session`，成功时显式提交，异常向上传播并由会话层回滚：
 
 - `activate_card(session, *, card_id, user_id, now=None)`：仅 `DRAFT` 卡片可首次激活为 `ACTIVE`，初始化 FSRS、写入 `cards.fsrs` 并将 `due_at` 设为 FSRS 到期时间；已激活卡片重复调用是幂等的，不会重置进度或修改到期时间；`SUSPENDED`、`DELETED`、不存在或其他用户的卡片会被拒绝；`DRAFT` 但已存在 FSRS 数据视为损坏并拒绝覆盖。
-- `activate_source_cards(session, *, source_id, user_id, now=None)`：按 `created_at`、`id` 顺序激活同一来源下所有 `DRAFT` 卡片，返回本次新激活数量；已激活卡片跳过且不修改到期时间，遇到非法状态或损坏 FSRS 时整批回滚。PR5A 的 `/accept` 使用该操作。
+- `activate_source_cards(session, *, source_id, user_id, now=None, commit=True)`：按 `created_at`、`id` 顺序激活同一来源下所有 `DRAFT` 卡片，返回本次新激活数量；已激活卡片跳过且不修改到期时间，遇到非法状态或损坏 FSRS 时整批回滚。`commit=False` 时服务自身不提交，由调用方在同一会话中继续写入并最终提交；异常时服务仍会回滚当前事务。PR5A 的 `/accept` 使用 `commit=False` 与来源状态更新组成单个事务。
 - `review_card(session, *, card_id, user_id, rating, reviewed_at=None)`：仅 `ACTIVE` 且已到期的卡片可复习，未到期返回 `CardNotDueError`，不做提前复习。校验存储的 FSRS 状态与 `cards.due_at` 一致后调用官方调度器，更新 `cards.fsrs`、`cards.due_at`、`cards.updated_at`，并写入一条 `review_logs`（评分、复习时间、评分前后到期时间）；任一步失败时卡片与日志一起回滚。
 - `list_due_cards(session, *, user_id, now=None, limit=20)`：只返回 `ACTIVE`、`due_at` 非空且 `<= now` 的卡片，按 `due_at`、`id` 升序稳定排序，`limit` 限制为 1–50；只读取数据库，不修改状态。
 
@@ -162,7 +164,7 @@ python -m app.channels.feishu.worker
 - 同一个飞书应用只能运行一个 worker 进程，多进程会重复消费事件和重复回复。
 - `FEISHU_ENABLED=false` 时 worker 会记录明确错误并以非零状态退出，不会建立长连接。
 - worker 启动时会验证数据库连通性和 Alembic head；数据库不可用或未迁移时 worker 会明确失败，不会构造 Feishu Client 或进入长连接。schema 校验在全部依赖之前完成。
-- worker 的依赖创建顺序为数据库与 schema → 卡片生成器 → 工作流执行器 → Feishu Client → 学习工作流与 handler → 长连接 runtime；关闭顺序为 runtime → 执行器 → 生成器 → 数据库。
+- worker 的依赖创建顺序为数据库与 schema → 卡片生成器 → 工作流执行器 → Feishu Client → 学习工作流与 handler → 长连接 runtime；关闭顺序为 runtime → 生成器 → 执行器 → 数据库。生成器通过执行器自己的事件循环关闭：worker 先 `runtime.close()`，再用 `executor.submit(generator.close()).result(timeout=10)` 等待关闭，最后关闭执行器和数据库；生成器关闭失败只记录异常类型，不会阻断执行器与数据库释放。只有执行器不存在或 `submit` 本身失败时才退回 `asyncio.run(generator.close())`，不会在 executor 线程之外关闭仍绑定该事件循环的生成器。
 - worker 不会自动执行 migration，部署前仍必须显式运行 `alembic upgrade head`。
 - CLI 遇到未预期的运行异常时只记录固定文案和异常类型（`error_type`），不输出 traceback、SDK 原始响应或其他异常详情。
 - worker 收到 `KeyboardInterrupt` 时记录日志并释放数据库连接；lark-oapi 1.7.5 没有公开的停止长连接 API，连接随进程退出由操作系统回收。
@@ -200,6 +202,8 @@ python -m app.channels.feishu.worker
 
 用户以 `channel=feishu`、`open_id` 作为外部 ID 落库；同一用户再次发消息会更新其 `chat_id`。消息正文、open_id 和 App Secret 不写入应用日志；worker 只记录启动、关闭、事件 ID、处理结果和错误类型。
 
+日志中的“飞书事件已入队”只表示 handler 已把任务提交给执行器，不代表 AI 生成或回复已完成；只有 handler 在 `mark_event_completed` 成功后才记录“飞书事件处理完成”。解析失败、提交失败和任务执行失败分别使用各自的固定日志。
+
 ## 飞书内容工作流（PR5A）
 
 PR5A 覆盖“学习内容转卡片草稿、确认/丢弃、事件可靠性”，不包含复习会话和每日提醒。
@@ -222,15 +226,15 @@ PR5A 覆盖“学习内容转卡片草稿、确认/丢弃、事件可靠性”�
 ### 命令语义
 
 - `/pending`：返回最近一条 `pending` 或 `drafted` 来源的摘要；最多 5 个正面，没有草稿时返回固定提示。
-- `/accept`：对最近一条 `drafted` 来源批量激活全部草稿卡片并初始化 FSRS；重复调用不会重复激活或改变 `due_at`，部分卡片已激活时只激活剩余草稿；成功后来源变为 `accepted`，回复本次激活数量和 `/review` 预告。
-- `/discard`：把当前 `drafted` 来源的草稿卡片标记为 `deleted`，来源变为 `discarded`；重复调用返回固定提示，不修改已处理数据。
+- `/accept`：对最近一条 `drafted` 来源批量激活全部草稿卡片并初始化 FSRS；重复调用不会重复激活或改变 `due_at`，部分卡片已激活时只激活剩余草稿。激活卡片、把来源改为 `accepted` 和更新 `updated_at` 在同一个事务中提交，任一步失败都会回滚全部改动，来源保持 `drafted`、卡片保持原状态。成功后回复本次激活数量和 `/review` 预告；只有 `DRAFT` 或 `ACTIVE` 卡片的来源可被接受，全部为 `deleted` 时返回无草稿提示。
+- `/discard`：先检查当前 `drafted` 来源是否已有 `ACTIVE` 卡片；存在时返回“该草稿已有部分卡片激活，请发送 /accept 完成激活。”并且不修改任何数据。全部卡片为 `DRAFT` 或 `DELETED` 时，把 `DRAFT` 卡片标记为 `deleted`，来源变为 `discarded`；重复调用返回固定提示，不修改已处理数据。
 - `/review` 尚未实现，`/accept` 的回复只包含后续功能预告。
 
 所有来源和卡片查询都带 `user_id`，命令不会读取或修改其他用户的数据。
 
 ### 执行器隔离
 
-`app/channels/feishu/executor.py` 提供 `AsyncWorkflowExecutor`：独立线程持有持久事件循环和 `asyncio.Queue`，按入队顺序串行执行任务。飞书回调只负责解析事件并调用 `submit()`，AI 请求和数据库工作都在执行器线程中完成，因此最长 30 秒以上的模型调用不会阻塞 lark-oapi 的 asyncio 事件循环。任务异常通过 `Future` 返回，日志只记录异常类型。worker 在关闭时先关闭长连接，再停止执行器，然后关闭生成器和数据库；任一关闭步骤失败不会阻断后续资源释放。
+`app/channels/feishu/executor.py` 提供 `AsyncWorkflowExecutor`：独立线程持有持久事件循环和 `asyncio.Queue`，按入队顺序串行执行任务。飞书回调只负责解析事件并调用 `submit()`，AI 请求和数据库工作都在执行器线程中完成，因此最长 30 秒以上的模型调用不会阻塞 lark-oapi 的 asyncio 事件循环。任务异常通过 `Future` 返回，日志只记录异常类型。worker 在关闭时先关闭长连接，再通过执行器提交并等待生成器关闭，接着关闭执行器和数据库；生成器的 `generate` 与 `close` 在同一执行器线程和事件循环中运行，任一关闭步骤失败不会阻断后续资源释放。
 
 ## 启动
 

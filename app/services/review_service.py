@@ -65,6 +65,7 @@ class ReviewService:
         source_id: str,
         user_id: str,
         now: datetime | None = None,
+        commit: bool = True,
     ) -> int:
         activation_time = utc_now() if now is None else normalize_utc(now)
         cards = session.scalars(
@@ -91,7 +92,8 @@ class ReviewService:
                 card.due_at = state.due
                 card.updated_at = activation_time
                 activated += 1
-            session.commit()
+            if commit:
+                session.commit()
         except Exception:
             session.rollback()
             raise

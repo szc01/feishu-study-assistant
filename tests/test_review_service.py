@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.db.engine import create_engine_from_url
 from app.db.models import Card, ReviewLog, Source, User
-from app.domain.types import CardStatus, ReviewRating
+from app.domain.types import CardStatus, ReviewRating, SourceStatus
 from app.scheduling.errors import (
     CardNotDueError,
     CardNotFoundError,
@@ -64,7 +64,11 @@ def _create_card(
     status: CardStatus = CardStatus.DRAFT,
     front: str = "问题",
 ) -> Card:
-    source = Source(user_id=user.id, content="FSRS 测试学习材料")
+    source = Source(
+        user_id=user.id,
+        content="FSRS 测试学习材料",
+        status=SourceStatus.ACCEPTED,
+    )
     session.add(source)
     session.commit()
     card = Card(
@@ -215,7 +219,11 @@ def _create_source_cards(
     user: User,
     statuses: list[CardStatus],
 ) -> tuple[Source, list[Card]]:
-    source = Source(user_id=user.id, content="批量激活测试材料")
+    source = Source(
+        user_id=user.id,
+        content="批量激活测试材料",
+        status=SourceStatus.DRAFTED,
+    )
     session.add(source)
     session.commit()
     cards: list[Card] = []
@@ -255,6 +263,68 @@ def test_activate_source_cards_activates_all_drafts(
     assert all(card.status is CardStatus.ACTIVE for card in cards)
     assert all(card.fsrs is not None for card in cards)
     assert all(card.due_at == _NOW for card in cards)
+
+
+def test_activate_source_cards_commit_false_defers_commit(
+    session: Session,
+    service: ReviewService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = _create_user(session)
+    source, cards = _create_source_cards(
+        session,
+        user,
+        [CardStatus.DRAFT, CardStatus.DRAFT],
+    )
+    commit_calls: list[bool] = []
+    original_commit = session.commit
+
+    def recording_commit() -> None:
+        commit_calls.append(True)
+        original_commit()
+
+    monkeypatch.setattr(session, "commit", recording_commit)
+
+    activated = service.activate_source_cards(
+        session,
+        source_id=source.id,
+        user_id=user.id,
+        now=_NOW,
+        commit=False,
+    )
+
+    assert activated == 2
+    assert commit_calls == []
+    assert all(card.status is CardStatus.ACTIVE for card in cards)
+
+    session.commit()
+    assert commit_calls == [True]
+
+
+def test_activate_source_cards_commit_false_rolls_back_on_invalid_card(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    source, cards = _create_source_cards(
+        session,
+        user,
+        [CardStatus.DRAFT, CardStatus.DELETED],
+    )
+
+    with pytest.raises(CardNotReviewableError):
+        service.activate_source_cards(
+            session,
+            source_id=source.id,
+            user_id=user.id,
+            now=_NOW,
+            commit=False,
+        )
+
+    session.expire_all()
+    assert cards[0].status is CardStatus.DRAFT
+    assert cards[0].fsrs is None
+    assert cards[1].status is CardStatus.DELETED
 
 
 def test_activate_source_cards_only_activates_remaining_drafts(
