@@ -50,6 +50,12 @@ class ReviewSessionStatus(StrEnum):
     ABANDONED = "abandoned"
 
 
+class ReminderStatus(StrEnum):
+    DELIVERING = "delivering"
+    SENT = "sent"
+    FAILED = "failed"
+
+
 def new_uuid() -> str:
     return str(uuid4())
 

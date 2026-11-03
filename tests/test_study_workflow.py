@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -21,15 +21,23 @@ from app.services.review_service import ReviewService
 from app.services.study_workflow import (
     ALREADY_ACCEPTED_TEXT,
     ALREADY_DISCARDED_TEXT,
+    ANSWER_WRONG_STEP_TEXT,
     CONTENT_TOO_LONG_TEXT,
     DISCARD_ACTIVE_CARDS_TEXT,
     DISCARDED_TEXT,
     EMPTY_CONTENT_TEXT,
     GENERATION_FAILED_TEXT,
     NO_ACCEPTABLE_DRAFT_TEXT,
+    NO_ACTIVE_REVIEW_TEXT,
     NO_DRAFT_TO_DISCARD_TEXT,
+    NO_DUE_REVIEW_TEXT,
     NO_PENDING_TEXT,
+    NO_RETRY_TEXT,
     PENDING_DRAFT_CONFLICT_TEXT,
+    RATE_USAGE_TEXT,
+    RATE_WRONG_STEP_TEXT,
+    REVIEW_COMPLETED_TEXT,
+    REVIEW_STOPPED_TEXT,
     StudyWorkflowService,
 )
 
@@ -789,3 +797,397 @@ def test_card_draft_confidence_values() -> None:
     assert Confidence.HIGH.value == "high"
     assert Confidence.MEDIUM.value == "medium"
     assert Confidence.LOW.value == "low"
+
+
+def _activate_card(
+    database: Database,
+    *,
+    user_id: str,
+    front: str = "问题",
+    back: str = "答案",
+    activated_at: datetime = NOW - timedelta(hours=1),
+) -> str:
+    with database.session() as session:
+        source = Source(
+            user_id=user_id,
+            content="来源",
+            status=SourceStatus.ACCEPTED,
+        )
+        session.add(source)
+        session.flush()
+        card = Card(
+            user_id=user_id,
+            source_id=source.id,
+            front=front,
+            back=back,
+        )
+        session.add(card)
+        session.flush()
+        card_id = card.id
+        ReviewService().activate_card(
+            session,
+            card_id=card_id,
+            user_id=user_id,
+            now=activated_at,
+        )
+        return card_id
+
+
+@pytest.mark.asyncio
+async def test_review_with_no_due_returns_fixed_text(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+
+    content = await _send(workflow, user_id, text="/review")
+
+    assert content == OutgoingText(text=NO_DUE_REVIEW_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_review_returns_question_with_progress(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id, front="光合作用是什么？")
+
+    content = await _send(workflow, user_id, text="/review")
+
+    assert isinstance(content, OutgoingText)
+    assert "光合作用是什么？" in content.text
+    assert "进度：已复习 0 张，剩余到期 1 张。" in content.text
+    assert "发送 /answer 查看答案" in content.text
+
+
+@pytest.mark.asyncio
+async def test_answer_returns_back_with_rating_hint(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id, front="问题", back="答案")
+    await _send(workflow, user_id, text="/review")
+
+    content = await _send(workflow, user_id, text="/answer")
+
+    assert isinstance(content, OutgoingText)
+    assert "问题" in content.text
+    assert "答案：答案" in content.text
+    assert "发送 /1 到 /4 进行评分" in content.text
+
+
+@pytest.mark.asyncio
+async def test_answer_without_session_returns_fixed_text(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+
+    content = await _send(workflow, user_id, text="/answer")
+
+    assert content == OutgoingText(text=NO_ACTIVE_REVIEW_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_answer_wrong_step_returns_fixed_text(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id)
+    await _send(workflow, user_id, text="/review")
+    await _send(workflow, user_id, text="/answer")
+
+    content = await _send(workflow, user_id, text="/answer")
+
+    assert content == OutgoingText(text=ANSWER_WRONG_STEP_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_rate_advances_to_next_card(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(
+        database,
+        user_id=user_id,
+        front="第一张",
+        activated_at=NOW - timedelta(hours=2),
+    )
+    _activate_card(
+        database,
+        user_id=user_id,
+        front="第二张",
+        activated_at=NOW - timedelta(hours=1),
+    )
+    await _send(workflow, user_id, text="/review")
+    await _send(workflow, user_id, text="/answer")
+
+    content = await _send(workflow, user_id, text="/3")
+
+    assert isinstance(content, OutgoingText)
+    assert "第二张" in content.text
+    assert "进度：已复习 1 张，剩余到期 1 张。" in content.text
+
+
+@pytest.mark.asyncio
+async def test_rate_completes_session(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id)
+    await _send(workflow, user_id, text="/review")
+    await _send(workflow, user_id, text="/answer")
+
+    content = await _send(workflow, user_id, text="/3")
+
+    expected = REVIEW_COMPLETED_TEXT.format(reviewed=1, remaining=0)
+    assert content == OutgoingText(text=expected)
+
+
+@pytest.mark.asyncio
+async def test_rate_shortcuts_one_to_four(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    for rating in (1, 2, 3, 4):
+        user_id = _user(database, external_id=f"ou_{rating}")
+        _activate_card(database, user_id=user_id)
+        await _send(workflow, user_id, text="/review")
+        await _send(workflow, user_id, text="/answer")
+
+        content = await _send(workflow, user_id, text=f"/{rating}")
+
+        expected = REVIEW_COMPLETED_TEXT.format(reviewed=1, remaining=0)
+        assert content == OutgoingText(text=expected)
+
+
+@pytest.mark.asyncio
+async def test_rate_usage_without_argument(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+
+    content = await _send(workflow, user_id, text="/rate")
+
+    assert content == OutgoingText(text=RATE_USAGE_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_rate_invalid_argument(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+
+    content = await _send(workflow, user_id, text="/rate 5")
+
+    assert content == OutgoingText(text=RATE_USAGE_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_rate_wrong_step_returns_fixed_text(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id)
+    await _send(workflow, user_id, text="/review")
+
+    content = await _send(workflow, user_id, text="/3")
+
+    assert content == OutgoingText(text=RATE_WRONG_STEP_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_repeated_rate_does_not_add_log(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id)
+    await _send(workflow, user_id, text="/review")
+    await _send(workflow, user_id, text="/answer")
+    await _send(workflow, user_id, text="/3")
+
+    content = await _send(workflow, user_id, text="/3")
+
+    assert content == OutgoingText(text=NO_ACTIVE_REVIEW_TEXT)
+    with database.session() as session:
+        from app.db.models import ReviewLog
+        assert session.scalar(select(func.count()).select_from(ReviewLog)) == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_abandons_session(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id)
+    await _send(workflow, user_id, text="/review")
+
+    content = await _send(workflow, user_id, text="/stop")
+
+    expected = REVIEW_STOPPED_TEXT.format(reviewed=0, remaining=1)
+    assert content == OutgoingText(text=expected)
+
+
+@pytest.mark.asyncio
+async def test_stop_without_session_returns_fixed_text(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+
+    content = await _send(workflow, user_id, text="/stop")
+
+    assert content == OutgoingText(text=NO_ACTIVE_REVIEW_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_stop_is_idempotent(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id)
+    await _send(workflow, user_id, text="/review")
+    await _send(workflow, user_id, text="/stop")
+
+    content = await _send(workflow, user_id, text="/stop")
+
+    assert content == OutgoingText(text=NO_ACTIVE_REVIEW_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_review_resumes_awaiting_review_session(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id, front="问题")
+    first = await _send(workflow, user_id, text="/review")
+
+    second = await _send(workflow, user_id, text="/review")
+
+    assert first == second
+
+
+@pytest.mark.asyncio
+async def test_review_resumes_awaiting_rating_session(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id, front="问题", back="答案")
+    await _send(workflow, user_id, text="/review")
+    await _send(workflow, user_id, text="/answer")
+
+    content = await _send(workflow, user_id, text="/review")
+
+    assert isinstance(content, OutgoingText)
+    assert "答案：答案" in content.text
+    assert "发送 /1 到 /4 进行评分" in content.text
+
+
+@pytest.mark.asyncio
+async def test_retry_with_no_source(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+
+    content = await _send(workflow, user_id, text="/retry")
+
+    assert content == OutgoingText(text=NO_RETRY_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_retry_retries_failed_source(
+    workflow: StudyWorkflowService,
+    generator: FakeGenerator,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    generator.error = RuntimeError("first failed")
+    await _send(workflow, user_id)
+    generator.error = None
+    generator.cards = [_draft("重试卡片")]
+
+    content = await _send(workflow, user_id, text="/retry")
+
+    assert isinstance(content, OutgoingCard)
+    sources = _sources(database)
+    assert len(sources) == 1
+    assert sources[0].status is SourceStatus.DRAFTED
+
+
+@pytest.mark.asyncio
+async def test_retry_retries_pending_source(
+    workflow: StudyWorkflowService,
+    generator: FakeGenerator,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    source_id = _add_source(database, user_id=user_id, message_id="om_pending")
+
+    content = await _send(workflow, user_id, text="/retry")
+
+    assert isinstance(content, OutgoingCard)
+    with database.session() as session:
+        source = session.get(Source, source_id)
+        assert source.status is SourceStatus.DRAFTED
+
+
+@pytest.mark.asyncio
+async def test_discard_pending_source(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    source_id = _add_source(database, user_id=user_id, message_id="om_pending")
+
+    content = await _send(workflow, user_id, text="/discard")
+
+    assert content == OutgoingText(text=DISCARDED_TEXT)
+    with database.session() as session:
+        source = session.get(Source, source_id)
+        assert source.status is SourceStatus.DISCARDED
+
+
+@pytest.mark.asyncio
+async def test_discard_is_idempotent_for_pending(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _add_source(database, user_id=user_id, message_id="om_pending")
+    await _send(workflow, user_id, text="/discard")
+
+    content = await _send(workflow, user_id, text="/discard")
+
+    assert content == OutgoingText(text=NO_DRAFT_TO_DISCARD_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_help_card_includes_review_commands(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+
+    content = await _send(workflow, user_id, text="/help")
+
+    assert isinstance(content, OutgoingCard)
+    text = _card_texts(content)
+    assert "/review" in text
+    assert "/answer" in text
+    assert "/rate 1-4" in text
+    assert "/stop" in text
+    assert "/retry" in text

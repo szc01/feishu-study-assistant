@@ -107,6 +107,7 @@ class ReviewService:
         user_id: str,
         rating: ReviewRating,
         reviewed_at: datetime | None = None,
+        commit: bool = True,
     ) -> ReviewResult:
         review_time = utc_now() if reviewed_at is None else normalize_utc(reviewed_at)
         rating_value = normalize_review_rating(rating)
@@ -141,7 +142,8 @@ class ReviewService:
             session.add(review_log)
             session.flush()
             review_log_id = review_log.id
-            session.commit()
+            if commit:
+                session.commit()
         except Exception:
             session.rollback()
             raise

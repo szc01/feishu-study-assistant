@@ -21,6 +21,9 @@ from app.db.engine import create_engine_from_url
 from app.db.migrations import get_alembic_head
 from app.db.session import Database, DatabaseUnavailableError, SchemaRevisionError
 from app.logging import configure_logging
+from app.scheduling.reminders import ReminderScheduler, ReminderService
+from app.services.review_service import ReviewService
+from app.services.review_session_service import ReviewSessionService
 from app.services.study_workflow import StudyWorkflowService
 
 logger = logging.getLogger("app.channels.feishu.worker")
@@ -38,6 +41,12 @@ class WsClient(Protocol):
     def start(self) -> None: ...
 
 
+class ReminderSchedulerLike(Protocol):
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+
 class LarkLongConnectionRuntime:
     def __init__(self, ws_client: WsClient) -> None:
         self._ws_client = ws_client
@@ -53,6 +62,7 @@ RuntimeFactory = Callable[[FeishuMessageHandler, Settings], FeishuRuntime]
 WsClientFactory = Callable[..., WsClient]
 GeneratorFactory = Callable[[Settings], CardGenerator]
 ExecutorFactory = Callable[[], WorkflowExecutor]
+ReminderSchedulerFactory = Callable[[ReminderService], ReminderSchedulerLike]
 
 
 def dispatch_message_event(payload: object, handler: FeishuMessageHandler) -> None:
@@ -126,6 +136,7 @@ def main(
     runtime_factory: RuntimeFactory | None = None,
     generator_factory: GeneratorFactory | None = None,
     executor_factory: ExecutorFactory | None = None,
+    reminder_scheduler_factory: ReminderSchedulerFactory | None = None,
 ) -> None:
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
@@ -141,6 +152,7 @@ def main(
     runtime: FeishuRuntime | None = None
     generator: CardGenerator | None = None
     executor: WorkflowExecutor | None = None
+    reminder_scheduler: ReminderSchedulerLike | None = None
     try:
         try:
             database.verify_schema(get_alembic_head())
@@ -155,9 +167,16 @@ def main(
             app_id=app_id,
             app_secret=app_secret.get_secret_value(),
         )
+        review_service = ReviewService()
+        review_session_service = ReviewSessionService(
+            database=database,
+            review_service=review_service,
+        )
         workflow = StudyWorkflowService(
             database=database,
             generator=generator,
+            review_service=review_service,
+            review_session_service=review_session_service,
         )
         handler = FeishuMessageHandler(
             database=database,
@@ -165,19 +184,34 @@ def main(
             workflow=workflow,
             executor=executor,
         )
+        reminder_service = ReminderService(database=database, sender=sender)
+        reminder_scheduler = (reminder_scheduler_factory or ReminderScheduler)(
+            reminder_service
+        )
         factory = runtime_factory or create_long_connection_runtime
         runtime = factory(handler, resolved_settings)
         logger.info("飞书 worker 启动")
+        reminder_scheduler.start()
         try:
             runtime.start()
         except KeyboardInterrupt:
             logger.info("飞书 worker 收到中断信号，准备关闭")
     finally:
+        _close_reminder_scheduler(reminder_scheduler)
         _close_runtime(runtime)
         _close_generator(generator, executor)
         _close_executor(executor)
         _close_database(database)
     logger.info("飞书 worker 已关闭")
+
+
+def _close_reminder_scheduler(scheduler: ReminderSchedulerLike | None) -> None:
+    if scheduler is None:
+        return
+    try:
+        scheduler.stop()
+    except Exception as exc:
+        logger.warning("提醒调度器关闭失败 error_type=%s", type(exc).__name__)
 
 
 def _close_runtime(runtime: FeishuRuntime | None) -> None:

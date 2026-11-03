@@ -793,6 +793,86 @@ def test_review_commit_failure_rolls_back_card_and_log(
         assert fresh_session.scalar(select(func.count()).select_from(ReviewLog)) == 0
 
 
+def test_review_commit_false_defers_commit_until_caller_commits(
+    session: Session,
+    database_engine: Engine,
+    service: ReviewService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    commit_calls: list[bool] = []
+    original_commit = session.commit
+
+    def recording_commit() -> None:
+        commit_calls.append(True)
+        original_commit()
+
+    monkeypatch.setattr(session, "commit", recording_commit)
+
+    result = service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=ReviewRating.GOOD,
+        reviewed_at=_NOW,
+        commit=False,
+    )
+
+    assert commit_calls == []
+    with Session(database_engine) as fresh_session:
+        stored_card = fresh_session.get(Card, card.id)
+        assert stored_card is not None
+        assert stored_card.due_at == _NOW
+        assert fresh_session.scalar(select(func.count()).select_from(ReviewLog)) == 0
+
+    session.commit()
+
+    assert commit_calls == [True]
+    with Session(database_engine) as fresh_session:
+        stored_card = fresh_session.get(Card, card.id)
+        stored_log = fresh_session.scalar(select(ReviewLog))
+        assert stored_card is not None
+        assert stored_card.due_at == result.due_after
+        assert stored_log is not None
+        assert stored_log.id == result.review_log_id
+
+
+def test_review_commit_false_rolls_back_on_flush_failure(
+    session: Session,
+    database_engine: Engine,
+    service: ReviewService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    activation = _activate(session, service, card, user)
+    stored_payload = dict(card.fsrs or {})
+
+    def _fail_flush() -> None:
+        raise RuntimeError("forced flush failure")
+
+    monkeypatch.setattr(session, "flush", _fail_flush)
+
+    with pytest.raises(RuntimeError):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=user.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW,
+            commit=False,
+        )
+
+    with Session(database_engine) as fresh_session:
+        stored_card = fresh_session.get(Card, card.id)
+        assert stored_card is not None
+        assert stored_card.fsrs == stored_payload
+        assert stored_card.due_at == activation.due_at
+        assert fresh_session.scalar(select(func.count()).select_from(ReviewLog)) == 0
+
+
 def test_list_due_cards_filters_status_and_due(
     session: Session,
     service: ReviewService,

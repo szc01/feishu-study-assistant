@@ -1,6 +1,6 @@
 # 飞书学习助手
 
-当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期、PR4 飞书机器人基础能力与 PR5A 内容工作流：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、学习内容转卡片草稿、`/pending` / `/accept` / `/discard`、事件租约与两次尝试。AI 调用在独立线程执行，不阻塞飞书长连接回调。复习会话、每日提醒与群聊 @机器人尚未实现。
+当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期、PR4 飞书机器人基础能力、PR5A 内容工作流与 PR5B 复习会话和每日提醒：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、学习内容转卡片草稿、`/pending` / `/accept` / `/discard`、`/review` / `/answer` / `/rate` / `/stop` / `/retry`、复习会话状态机、每日飞书提醒、事件租约与两次尝试。AI 调用在独立线程执行，不阻塞飞书长连接回调。每日提醒由 APScheduler 在 worker 进程内调度，仅运行在飞书 worker，不随 FastAPI 启动。群聊 @机器人、交互卡片按钮、管理页面与完整 outbox 尚未实现。
 
 ## 环境要求
 
@@ -61,9 +61,11 @@ mkdir -p data
 alembic upgrade head
 ```
 
-迁移必须在部署流程中显式执行，应用启动时不会自动迁移。`alembic upgrade head` 可重复执行，已应用的迁移不会重复写入。当前包含 `0001`（初始结构）、`0002`（用户一致性、状态约束与表结构加固）、`0003`（内容工作流）和 `0004`（单用户单 open source）；`0002` 与 `0003` 使用 SQLite batch 模式重建表，均可降级到上一版本。`0003` 为来源增加 `external_message_id` 与 `(user_id, external_message_id)` 唯一约束，为卡片增加 `source_quote`、`confidence`，为事件表增加 `status`、`attempts`、`updated_at`、`last_error_type`；升级时已有事件视为 `completed`，已有来源的消息 ID 与已有卡片的摘录、置信度均为空。降级到 `0002` 时 `discarded` 来源会归一为 `failed`，其余数据保留。
+迁移必须在部署流程中显式执行，应用启动时不会自动迁移。`alembic upgrade head` 可重复执行，已应用的迁移不会重复写入。当前包含 `0001`（初始结构）、`0002`（用户一致性、状态约束与表结构加固）、`0003`（内容工作流）、`0004`（单用户单 open source）和 `0005`（复习会话复合外键与提醒投递状态）；`0002` 与 `0003` 使用 SQLite batch 模式重建表，均可降级到上一版本。`0003` 为来源增加 `external_message_id` 与 `(user_id, external_message_id)` 唯一约束，为卡片增加 `source_quote`、`confidence`，为事件表增加 `status`、`attempts`、`updated_at`、`last_error_type`；升级时已有事件视为 `completed`，已有来源的消息 ID 与已有卡片的摘录、置信度均为空。降级到 `0002` 时 `discarded` 来源会归一为 `failed`，其余数据保留。
 
 `0004` 增加部分唯一索引 `uq_sources_one_open_per_user ON sources(user_id) WHERE status IN ('pending', 'drafted')`，同一用户最多只能有一条 `pending` 或 `drafted` 来源，`failed`、`accepted`、`discarded` 不占用该约束。升级前如果同一用户已存在多条 open source，`0004` 会因唯一约束失败并保持原 revision，不会删除或静默修改任何数据；需要手动把多余来源改为终态（或只保留一条）后重新执行 `alembic upgrade head`。降级 `0004` 到 `0003` 只删除该索引，保留全部数据。
+
+`0005` 修改 `review_sessions.current_card_id` 为复合外键 `(current_card_id, user_id) -> cards(id, user_id) ON DELETE CASCADE`，替换原先的单列外键；`current_card_id` 仍允许 NULL，非空时卡片必须与 session 属于同一用户，删除当前卡片会级联删除该复习会话（复习历史 `review_logs` 保留）。同时为 `reminders` 增加投递状态：`status`（`delivering` / `sent` / `failed`，默认 `sent`）、`attempts`（默认 1，`>=1`）、`updated_at`（UTC，默认 `CURRENT_TIMESTAMP`）和 `last_error_type`（可空）；已有提醒视为 `sent`。降级 `0005` 会还原单列外键并移除提醒投递列，保留全部数据。
 
 ```bash
 alembic current
@@ -179,10 +181,15 @@ python -m app.channels.feishu.worker
 | `/help` 或 `\help` | 帮助卡片 |
 | `/pending` 或 `\pending` | 当前草稿摘要卡片；没有草稿时返回固定提示 |
 | `/accept` 或 `\accept` | 激活当前草稿中的全部卡片，返回激活数量并提示后续 `/review` |
-| `/discard` 或 `\discard` | 丢弃当前草稿并删除其草稿卡片 |
+| `/discard` 或 `\discard` | 丢弃当前 `pending` 或 `drafted` 来源；存在激活卡片时拒绝并提示 `/accept` |
+| `/review` 或 `\review` | 开始或恢复复习会话；返回当前卡片问题或答案 |
+| `/answer` 或 `\answer` | 查看答案；仅在 `awaiting_review` 步骤可用 |
+| `/rate 1-4` 或 `/1`–`/4` | 为当前卡片评分；`/1` 忘记、`/2` 困难、`/3` 良好、`/4` 简单 |
+| `/stop` 或 `\stop` | 结束当前复习会话，返回本次复习摘要 |
+| `/retry` 或 `\retry` | 重试最近一条 `pending` 或 `failed` 来源的卡片生成 |
 | 其他普通文本 | 按 PR5A 流程生成卡片草稿摘要卡片 |
 
-命令会去除首尾空白且大小写不敏感。未知命令返回固定提示，不回显用户输入。群聊消息直接忽略；群聊 @机器人、`card.action.trigger` 和按钮交互留到 PR5B。
+命令会去除首尾空白且大小写不敏感。未知命令返回固定提示，不回显用户输入。群聊消息直接忽略；群聊 @机器人、`card.action.trigger` 和按钮交互尚未实现。
 
 帮助卡片和草稿摘要卡片只包含标题、说明和纯文本元素，不包含按钮或回调数据，因此 PR5A 仍不实现 `card.action.trigger`。
 
@@ -227,14 +234,130 @@ PR5A 覆盖“学习内容转卡片草稿、确认/丢弃、事件可靠性”�
 
 - `/pending`：返回最近一条 `pending` 或 `drafted` 来源的摘要；最多 5 个正面，没有草稿时返回固定提示。
 - `/accept`：对最近一条 `drafted` 来源批量激活全部草稿卡片并初始化 FSRS；重复调用不会重复激活或改变 `due_at`，部分卡片已激活时只激活剩余草稿。激活卡片、把来源改为 `accepted` 和更新 `updated_at` 在同一个事务中提交，任一步失败都会回滚全部改动，来源保持 `drafted`、卡片保持原状态。成功后回复本次激活数量和 `/review` 预告；只有 `DRAFT` 或 `ACTIVE` 卡片的来源可被接受，全部为 `deleted` 时返回无草稿提示。
-- `/discard`：先检查当前 `drafted` 来源是否已有 `ACTIVE` 卡片；存在时返回“该草稿已有部分卡片激活，请发送 /accept 完成激活。”并且不修改任何数据。全部卡片为 `DRAFT` 或 `DELETED` 时，把 `DRAFT` 卡片标记为 `deleted`，来源变为 `discarded`；重复调用返回固定提示，不修改已处理数据。
-- `/review` 尚未实现，`/accept` 的回复只包含后续功能预告。
+- `/discard`：先检查当前 `pending` 或 `drafted` 来源是否已有 `ACTIVE` 卡片；存在时返回”该草稿已有部分卡片激活，请发送 /accept 完成激活。”并且不修改任何数据。全部卡片为 `DRAFT` 或 `DELETED` 时，把 `DRAFT` 卡片标记为 `deleted`，来源变为 `discarded`；重复调用返回固定提示，不修改已处理数据。PR5B 扩展为同时处理 `pending` 来源（直接标记 `discarded`，不创建卡片）。
+- `/review`、`/answer`、`/rate`、`/stop`、`/retry` 由 PR5B 实现，详见下方复习会话与每日提醒章节。
 
 所有来源和卡片查询都带 `user_id`，命令不会读取或修改其他用户的数据。
 
 ### 执行器隔离
 
 `app/channels/feishu/executor.py` 提供 `AsyncWorkflowExecutor`：独立线程持有持久事件循环和 `asyncio.Queue`，按入队顺序串行执行任务。飞书回调只负责解析事件并调用 `submit()`，AI 请求和数据库工作都在执行器线程中完成，因此最长 30 秒以上的模型调用不会阻塞 lark-oapi 的 asyncio 事件循环。任务异常通过 `Future` 返回，日志只记录异常类型。worker 在关闭时先关闭长连接，再通过执行器提交并等待生成器关闭，接着关闭执行器和数据库；生成器的 `generate` 与 `close` 在同一执行器线程和事件循环中运行，任一关闭步骤失败不会阻断后续资源释放。
+
+## 复习会话与每日提醒（PR5B）
+
+PR5B 实现 `/review`、`/answer`、`/rate`、`/stop`、`/retry` 命令，以及每日飞书提醒。复习会话由 `ReviewSessionService` 管理，提醒由 `ReminderService` 和 `ReminderScheduler` 调度。
+
+### 复习会话状态机
+
+`ReviewSessionService` 维护每个用户的活动复习会话，会话状态存储在 `review_sessions` 表。每个用户最多一个 `active` 会话（由部分唯一索引 `uq_review_sessions_active_user` 保证）。
+
+**会话生命周期：**
+
+1. **开始复习（`/review`）**：
+   - 查找用户的 `active` 会话；存在则恢复，不创建新会话。
+   - 不存在时查询到期 `ACTIVE` 卡片（`due_at <= now`），按 `due_at`、`id` 升序取最早一张。
+   - 无到期卡片返回固定"暂无到期卡片"。
+   - 创建 `active` 会话：`current_card_id=card.id`、`step=awaiting_review`、`version=1`。
+   - 返回卡片正面、进度（已复习/剩余到期）和命令提示。
+
+2. **查看答案（`/answer`）**：
+   - 必须有 `active` 会话且 `step=awaiting_review`。
+   - 返回卡片正面、背面和评分提示。
+   - 更新 `step=awaiting_rating`、`version+1`。
+   - 无会话或步骤不正确返回固定提示。
+
+3. **评分（`/rate 1-4` 或 `/1`–`/4`）**：
+   - 必须有 `active` 会话且 `step=awaiting_rating`。
+   - 使用 `normalize_review_rating` 校验评分（1–4 整数）。
+   - 调用 `ReviewService.review_card(..., commit=False)` 更新卡片 FSRS 状态和写入 `review_log`，但不提交。
+   - 在同一事务中查询下一张到期卡片（排除当前卡片）：
+     - 有下一张：`current_card_id=next.id`、`step=awaiting_review`、`version+1`。
+     - 无下一张：`status=completed`、`current_card_id=None`、`version+1`。
+   - 卡片、`review_log`、会话一并提交；任一步失败全部回滚。
+   - 有下一张时返回问题提示；无下一张时返回完成摘要（已复习/剩余到期）。
+   - 重复评分（会话已完成后再次 `/rate`）返回固定提示，不写入重复 `review_log`。
+
+4. **结束复习（`/stop`）**：
+   - `active` 会话存在时：`status=abandoned`、`current_card_id=None`、`version+1`，提交。
+   - 返回本次复习摘要（已复习/剩余到期）。
+   - 无 `active` 会话返回固定提示；重复 `/stop` 幂等。
+
+**会话恢复：**
+
+- `active` 会话的 `current_card_id` 不存在、非 `ACTIVE` 或不属于用户时，`start` 会放弃旧会话并尝试创建新会话。
+- `step=awaiting_review` 时 `/review` 返回当前问题；`step=awaiting_rating` 时返回当前答案和评分提示。
+- 每次状态更新必须递增 `version`，用于乐观并发控制。
+
+**数据隔离：**
+
+- 所有查询和更新都带 `user_id`，不会读取或修改其他用户的会话或卡片。
+- 不在日志中输出卡片正面、背面或用户回答内容。
+
+**`ReviewService.review_card` 事务扩展：**
+
+- 新增 `commit: bool = True` 参数；默认行为不变。
+- `commit=False` 时服务不自行提交，由调用方在同一事务中继续更新 `ReviewSession` 并最终提交。
+- 异常时仍回滚，保证卡片、FSRS、`due_at`、`review_log` 和会话一致性。
+
+### 每日提醒
+
+`ReminderService` 和 `ReminderScheduler` 实现每日飞书提醒，调度规则：
+
+1. 查询所有用户，按 `user.timezone` 使用 `ZoneInfo` 计算本地时间；无效时区记录异常类型并跳过该用户。
+2. 每日提醒计划时间为 `user.reminder_time`（默认 09:00）。
+3. 允许 2 小时补发窗口：`now` 在 `[scheduled, scheduled + 2h)` 内才发送。
+4. 跨午夜场景正确计算 `local_date`：例如 `reminder_time=23:30`、用户时区 `UTC`、`now=次日 00:30 UTC`，`local_date` 为前一天。
+5. 查询该用户当前到期卡片数量（`ACTIVE` 且 `due_at <= now`）。
+6. `due_count=0` 时不创建 `reminder` 记录、不发送消息。
+7. 发送内容固定：`"今日有 {count} 张卡片到期，发送 /review 开始复习。"`，不包含卡片问题或答案。
+8. 使用提醒唯一约束和 `status` 做幂等。
+
+**Reminder claim 语义：**
+
+`app/repositories/reminders.py` 提供 `claim_reminder`、`mark_reminder_sent`、`mark_reminder_failed`：
+
+- 新提醒以 `status=delivering`、`attempts=1` 插入。
+- `sent` 状态不重领。
+- `failed` 且 `attempts < 3` 可重领。
+- `delivering` 新鲜租约 5 分钟内不重领；超过 5 分钟可重领。
+- 领取使用唯一约束 + 条件 `UPDATE`，不做先查后写。
+- 成功时 `status=sent`、`sent_at=now`、`updated_at=now`。
+- 失败时 `status=failed`、`last_error_type=异常类名`（截断至 64 字符）。
+- 单日最多 3 次自动发送尝试。
+- 不记录消息正文或 SDK 响应。
+
+**ReminderScheduler 生命周期：**
+
+- 使用 APScheduler `BackgroundScheduler`，`timezone=UTC`。
+- 每 60 秒运行一次 `ReminderService.run_once`。
+- `max_instances=1`、`coalesce=True`、`misfire_grace_time=30`。
+- `start`/`stop`/`shutdown` 幂等。
+- 测试使用 fake scheduler 或直接测试服务，不启动真实 APScheduler 后台线程。
+
+**Worker 集成：**
+
+- Worker `main` 创建顺序：DB + schema → CardGenerator → AsyncWorkflowExecutor → Feishu Client → ReviewService + ReviewSessionService → StudyWorkflowService → Handler → ReminderService + ReminderScheduler → Runtime。
+- 启动顺序：`reminder_scheduler.start()` → `runtime.start()`。
+- 关闭顺序：`reminder_scheduler.stop()` → `runtime.close()` → generator close via executor → `executor.close()` → `database.dispose()`。
+- Scheduler 启动失败时关闭已创建资源；关闭异常只记录类型，不阻断后续释放。
+
+### /retry 与 /discard 扩展
+
+**`/retry`：**
+
+- 查找用户最近一条 `pending` 或 `failed` 来源。
+- 若其他 open source（`pending` 或 `drafted`）存在，返回现有冲突提示。
+- 若来源已 `discarded` 或 `accepted`，返回固定提示。
+- 对 `pending`/`failed` 来源重新调用现有 AI 生成流程，不创建新来源。
+- 用于恢复 worker 崩溃后遗留的 `pending` 来源或重试 `failed` 来源。
+
+**`/discard` 扩展：**
+
+- PR5B 扩展为同时处理 `pending` 和 `drafted` 来源。
+- `pending` 来源直接标记 `discarded`，不创建卡片。
+- `drafted` 来源行为不变：把 `DRAFT` 卡片标记为 `deleted`，来源变为 `discarded`。
+- 存在 `ACTIVE` 卡片时仍拒绝并提示 `/accept`。
+- 重复调用幂等。
 
 ## 启动
 

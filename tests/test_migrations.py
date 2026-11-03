@@ -25,6 +25,7 @@ from app.db.models import (
 from app.domain.cards import Confidence
 from app.domain.types import (
     ProcessedEventStatus,
+    ReminderStatus,
     ReviewRating,
     ReviewSessionStatus,
     ReviewStep,
@@ -253,6 +254,30 @@ def test_head_migration_creates_expected_schema(
     assert session_indexes["uq_review_sessions_active_user"]["unique"] == 1
     assert session_indexes["uq_review_sessions_active_user"]["column_names"] == ["user_id"]
 
+    session_foreign_keys = {
+        constraint["name"]: constraint
+        for constraint in inspector.get_foreign_keys("review_sessions")
+    }
+    current_card_foreign_key = session_foreign_keys[
+        "fk_review_sessions_current_card_id_user_id_cards"
+    ]
+    assert current_card_foreign_key["constrained_columns"] == [
+        "current_card_id",
+        "user_id",
+    ]
+    assert current_card_foreign_key["referred_columns"] == ["id", "user_id"]
+
+    reminder_columns = {
+        column["name"]: column for column in inspector.get_columns("reminders")
+    }
+    assert {"status", "attempts", "last_error_type", "updated_at"} <= set(
+        reminder_columns
+    )
+    assert reminder_columns["status"]["nullable"] is False
+    assert reminder_columns["attempts"]["nullable"] is False
+    assert reminder_columns["last_error_type"]["nullable"] is True
+    assert reminder_columns["updated_at"]["nullable"] is False
+
     with database_engine.connect() as connection:
         table_sql = dict(
             connection.execute(
@@ -283,6 +308,15 @@ def test_head_migration_creates_expected_schema(
     assert "ck_sources_status" in table_sql["sources"]
     assert "ck_processed_events_status" in table_sql["processed_events"]
     assert "ck_processed_events_attempts" in table_sql["processed_events"]
+    assert "fk_review_sessions_current_card_id_user_id_cards" in table_sql[
+        "review_sessions"
+    ]
+    assert "fk_review_sessions_current_card_id_cards" not in table_sql[
+        "review_sessions"
+    ]
+    assert "ON DELETE CASCADE" in table_sql["review_sessions"]
+    assert "ck_reminders_status" in table_sql["reminders"]
+    assert "ck_reminders_attempts" in table_sql["reminders"]
     assert "uq_reminders_user_date_kind" in table_sql["reminders"]
     assert "uq_processed_events_event_id" in table_sql["processed_events"]
     assert "uq_users_channel_external_id" in table_sql["users"]
@@ -709,6 +743,121 @@ def test_0004_upgrade_fails_on_conflicting_open_sources(
     assert statuses == {"pending", "drafted"}
 
 
+def test_0005_upgrade_and_downgrade_preserve_data(
+    sqlite_database: tuple[str, Path],
+    alembic_config: Config,
+) -> None:
+    database_url, _ = sqlite_database
+    command.upgrade(alembic_config, "0004")
+
+    engine = create_engine_from_url(database_url)
+    try:
+        _seed_legacy_rows(engine)
+    finally:
+        engine.dispose()
+
+    command.upgrade(alembic_config, "0005")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0005"
+    assert counts == {
+        "users": 1,
+        "sources": 1,
+        "cards": 1,
+        "review_logs": 1,
+        "review_sessions": 1,
+        "reminders": 1,
+        "processed_events": 1,
+    }
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.connect() as connection:
+            reminder = connection.execute(
+                text(
+                    "SELECT status, attempts, last_error_type, updated_at "
+                    "FROM reminders"
+                )
+            ).one()
+            session_card_id = connection.execute(
+                text("SELECT current_card_id FROM review_sessions")
+            ).scalar_one()
+            table_sql = dict(
+                connection.execute(
+                    text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+                ).all()
+            )
+    finally:
+        engine.dispose()
+
+    assert reminder[0] == "sent"
+    assert reminder[1] == 1
+    assert reminder[2] is None
+    assert reminder[3] is not None
+    assert session_card_id == _LEGACY_CARD_ID
+    assert "fk_review_sessions_current_card_id_user_id_cards" in table_sql[
+        "review_sessions"
+    ]
+
+    command.downgrade(alembic_config, "0004")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0004"
+    assert counts == {
+        "users": 1,
+        "sources": 1,
+        "cards": 1,
+        "review_logs": 1,
+        "review_sessions": 1,
+        "reminders": 1,
+        "processed_events": 1,
+    }
+
+    engine = create_engine_from_url(database_url)
+    try:
+        inspector = inspect(engine)
+        reminder_columns = {
+            column["name"] for column in inspector.get_columns("reminders")
+        }
+        with engine.connect() as connection:
+            reminder = connection.execute(
+                text("SELECT local_date, kind, sent_at FROM reminders")
+            ).one()
+            session_card_id = connection.execute(
+                text("SELECT current_card_id FROM review_sessions")
+            ).scalar_one()
+            table_sql = dict(
+                connection.execute(
+                    text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+                ).all()
+            )
+    finally:
+        engine.dispose()
+
+    assert {"status", "attempts", "last_error_type", "updated_at"}.isdisjoint(
+        reminder_columns
+    )
+    assert str(reminder[0]) == "2026-11-02"
+    assert reminder[1] == "daily_review"
+    assert reminder[2] is None
+    assert session_card_id == _LEGACY_CARD_ID
+    assert "fk_review_sessions_current_card_id_cards" in table_sql["review_sessions"]
+
+    command.upgrade(alembic_config, "0005")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0005"
+    assert counts == {
+        "users": 1,
+        "sources": 1,
+        "cards": 1,
+        "review_logs": 1,
+        "review_sessions": 1,
+        "reminders": 1,
+        "processed_events": 1,
+    }
+
+
 def test_0004_only_one_open_source_per_user(database_engine: Engine) -> None:
     with Session(database_engine) as session:
         first_user = _add_user(session, "ou_open_first")
@@ -1071,7 +1220,9 @@ def test_review_log_card_must_belong_to_same_user(database_engine: Engine) -> No
         assert session.scalar(select(func.count()).select_from(ReviewLog)) == 0
 
 
-def test_deleting_source_cascades_cards_and_review_logs(database_engine: Engine) -> None:
+def test_deleting_source_cascades_cards_review_logs_and_sessions(
+    database_engine: Engine,
+) -> None:
     with Session(database_engine) as session:
         user = _add_user(session, "ou_source_cascade")
         source = _add_source(session, user)
@@ -1103,9 +1254,59 @@ def test_deleting_source_cascades_cards_and_review_logs(database_engine: Engine)
     with Session(database_engine) as session:
         assert session.get(Card, card_id) is None
         assert session.scalar(select(func.count()).select_from(ReviewLog)) == 0
-        stored_session = session.get(ReviewSession, review_session_id)
-        assert stored_session is not None
-        assert stored_session.current_card_id is None
+        assert session.get(ReviewSession, review_session_id) is None
+
+
+def test_review_session_current_card_must_belong_to_same_user(
+    database_engine: Engine,
+) -> None:
+    with Session(database_engine) as session:
+        first_user = _add_user(session, "ou_session_first")
+        second_user = _add_user(session, "ou_session_second")
+        source = _add_source(session, first_user)
+        card = _add_card(session, first_user, source)
+        session.commit()
+        first_user_id = first_user.id
+        second_user_id = second_user.id
+        card_id = card.id
+
+    with pytest.raises(IntegrityError), Session(database_engine) as session:
+        session.add(
+            ReviewSession(user_id=second_user_id, current_card_id=card_id)
+        )
+        session.commit()
+
+    with Session(database_engine) as session:
+        session.add(ReviewSession(user_id=first_user_id, current_card_id=card_id))
+        session.commit()
+
+    with Session(database_engine) as session:
+        stored = session.scalars(select(ReviewSession)).one()
+        assert stored.user_id == first_user_id
+        assert stored.current_card_id == card_id
+
+
+def test_deleting_current_card_cascades_review_session(
+    database_engine: Engine,
+) -> None:
+    with Session(database_engine) as session:
+        user = _add_user(session, "ou_session_cascade")
+        source = _add_source(session, user)
+        card = _add_card(session, user, source)
+        review_session = ReviewSession(user_id=user.id, current_card_id=card.id)
+        session.add(review_session)
+        session.commit()
+        card_id = card.id
+        review_session_id = review_session.id
+
+    with Session(database_engine) as session:
+        stored_card = session.get(Card, card_id)
+        assert stored_card is not None
+        session.delete(stored_card)
+        session.commit()
+
+    with Session(database_engine) as session:
+        assert session.get(ReviewSession, review_session_id) is None
 
 
 def test_deleting_user_cascades_all_user_scoped_rows(database_engine: Engine) -> None:
@@ -1192,6 +1393,85 @@ def test_reminder_unique_constraint(database_engine: Engine) -> None:
                 "kind": "weekly_summary",
             },
         )
+
+
+def test_reminder_delivery_state_defaults_and_constraints(
+    database_engine: Engine,
+) -> None:
+    with Session(database_engine) as session:
+        user = _add_user(session, "ou_reminder_state")
+        session.commit()
+        user_id = user.id
+
+    with database_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO reminders (id, user_id, local_date, kind, sent_at) "
+                "VALUES (:id, :user_id, '2026-11-02', 'daily', "
+                "'2026-11-02 01:00:00.000000')"
+            ),
+            {
+                "id": "00000000-0000-0000-0000-000000000013",
+                "user_id": user_id,
+            },
+        )
+
+    with Session(database_engine) as session:
+        reminder = session.get(Reminder, "00000000-0000-0000-0000-000000000013")
+
+    assert reminder is not None
+    assert reminder.status is ReminderStatus.SENT
+    assert reminder.attempts == 1
+    assert reminder.last_error_type is None
+    assert reminder.updated_at is not None
+    assert reminder.sent_at == datetime(2026, 11, 2, 1, 0, tzinfo=UTC)
+
+    with pytest.raises(IntegrityError), database_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO reminders (id, user_id, local_date, kind, status) "
+                "VALUES (:id, :user_id, '2026-11-03', 'daily', 'pending')"
+            ),
+            {
+                "id": "00000000-0000-0000-0000-000000000014",
+                "user_id": user_id,
+            },
+        )
+
+    with pytest.raises(IntegrityError), database_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO reminders (id, user_id, local_date, kind, attempts) "
+                "VALUES (:id, :user_id, '2026-11-03', 'daily', 0)"
+            ),
+            {
+                "id": "00000000-0000-0000-0000-000000000015",
+                "user_id": user_id,
+            },
+        )
+
+    with database_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO reminders "
+                "(id, user_id, local_date, kind, status, attempts, last_error_type) "
+                "VALUES (:id, :user_id, '2026-11-03', 'daily', 'failed', 2, "
+                "'RuntimeError')"
+            ),
+            {
+                "id": "00000000-0000-0000-0000-000000000016",
+                "user_id": user_id,
+            },
+        )
+
+    with Session(database_engine) as session:
+        failed = session.get(Reminder, "00000000-0000-0000-0000-000000000016")
+
+    assert failed is not None
+    assert failed.status is ReminderStatus.FAILED
+    assert failed.attempts == 2
+    assert failed.last_error_type == "RuntimeError"
+    assert failed.sent_at is None
 
 
 def test_card_status_and_rating_constraints(database_engine: Engine) -> None:

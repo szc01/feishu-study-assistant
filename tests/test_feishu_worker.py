@@ -29,6 +29,7 @@ from app.channels.feishu.worker import (
 from app.config import Settings
 from app.db.engine import create_engine_from_url
 from app.db.session import Database
+from app.scheduling.reminders import ReminderService
 
 
 def _settings(**overrides: object) -> Settings:
@@ -81,6 +82,8 @@ class FakeRuntime:
 
     def start(self) -> None:
         self.started += 1
+        if self.order is not None:
+            self.order.append("runtime-start")
         if self.error is not None:
             raise self.error
 
@@ -153,6 +156,29 @@ class FakeExecutor:
 
 
 @dataclass
+class FakeScheduler:
+    order: list[str] | None = None
+    start_error: BaseException | None = None
+    close_error: BaseException | None = None
+    started: int = 0
+    stopped: int = 0
+
+    def start(self) -> None:
+        self.started += 1
+        if self.order is not None:
+            self.order.append("scheduler-start")
+        if self.start_error is not None:
+            raise self.start_error
+
+    def stop(self) -> None:
+        self.stopped += 1
+        if self.order is not None:
+            self.order.append("scheduler")
+        if self.close_error is not None:
+            raise self.close_error
+
+
+@dataclass
 class FakeHandler:
     error: Exception | None = None
     messages: list[Any] = field(default_factory=list)
@@ -210,6 +236,7 @@ def test_main_constructs_handler_and_closes_everything_in_order(
     runtime = FakeRuntime(order=order)
     generator = FakeGenerator(order=order)
     executor = FakeExecutor(order=order)
+    scheduler = FakeScheduler(order=order)
     captured: dict[str, Any] = {}
     original_dispose = Database.dispose
 
@@ -227,21 +254,37 @@ def test_main_constructs_handler_and_closes_everything_in_order(
         captured["settings"] = resolved
         return runtime
 
+    def scheduler_factory(service: ReminderService) -> FakeScheduler:
+        captured["reminder_service"] = service
+        return scheduler
+
     with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
         main(
             settings,
             runtime_factory=runtime_factory,
             generator_factory=lambda resolved: generator,
             executor_factory=lambda: executor,
+            reminder_scheduler_factory=scheduler_factory,
         )
 
     assert isinstance(captured["handler"], FeishuMessageHandler)
+    assert isinstance(captured["reminder_service"], ReminderService)
     assert captured["settings"] is settings
     assert runtime.started == 1
     assert runtime.closed == 1
+    assert scheduler.started == 1
+    assert scheduler.stopped == 1
     assert generator.closed == 1
     assert executor.closed == 1
-    assert order == ["runtime", "generator", "executor", "database"]
+    assert order == [
+        "scheduler-start",
+        "runtime-start",
+        "scheduler",
+        "runtime",
+        "generator",
+        "executor",
+        "database",
+    ]
     assert "飞书 worker 启动" in caplog.text
     assert "飞书 worker 已关闭" in caplog.text
     assert "worker-secret" not in caplog.text
@@ -289,16 +332,20 @@ def test_main_closes_runtime_after_keyboard_interrupt(
     database_url, _ = migrated_database
     settings = _settings(database_url=database_url)
     runtime = FakeRuntime(error=KeyboardInterrupt())
+    scheduler = FakeScheduler()
 
     main(
         settings,
         runtime_factory=lambda handler, resolved: runtime,
         generator_factory=lambda resolved: FakeGenerator(),
         executor_factory=lambda: FakeExecutor(),
+        reminder_scheduler_factory=lambda service: scheduler,
     )
 
     assert runtime.started == 1
     assert runtime.closed == 1
+    assert scheduler.started == 1
+    assert scheduler.stopped == 1
 
 
 def test_main_closes_runtime_when_start_fails(
@@ -309,6 +356,7 @@ def test_main_closes_runtime_when_start_fails(
     runtime = FakeRuntime(error=RuntimeError("sdk failure"))
     generator = FakeGenerator()
     executor = FakeExecutor()
+    scheduler = FakeScheduler()
 
     with pytest.raises(RuntimeError, match="sdk failure"):
         main(
@@ -316,9 +364,12 @@ def test_main_closes_runtime_when_start_fails(
             runtime_factory=lambda handler, resolved: runtime,
             generator_factory=lambda resolved: generator,
             executor_factory=lambda: executor,
+            reminder_scheduler_factory=lambda service: scheduler,
         )
 
     assert runtime.closed == 1
+    assert scheduler.started == 1
+    assert scheduler.stopped == 1
     assert generator.closed == 1
     assert executor.closed == 1
 
@@ -343,6 +394,7 @@ def test_main_rejects_unmigrated_database(
     generator_calls: list[Settings] = []
     executor_calls: list[bool] = []
     runtime_calls: list[FeishuMessageHandler] = []
+    scheduler_calls: list[ReminderService] = []
 
     def runtime_factory(
         handler: FeishuMessageHandler,
@@ -359,17 +411,23 @@ def test_main_rejects_unmigrated_database(
         executor_calls.append(True)
         return FakeExecutor()
 
+    def scheduler_factory(service: ReminderService) -> FakeScheduler:
+        scheduler_calls.append(service)
+        return FakeScheduler()
+
     with pytest.raises(FeishuWorkerError, match="数据库架构未就绪"):
         main(
             settings,
             runtime_factory=runtime_factory,
             generator_factory=generator_factory,
             executor_factory=executor_factory,
+            reminder_scheduler_factory=scheduler_factory,
         )
 
     assert generator_calls == []
     assert executor_calls == []
     assert runtime_calls == []
+    assert scheduler_calls == []
     assert runtime.started == 0
     assert runtime.closed == 0
 
@@ -389,6 +447,7 @@ def test_main_rejects_database_stopped_at_old_revision(
             runtime_factory=lambda handler, resolved: runtime,
             generator_factory=lambda resolved: FakeGenerator(),
             executor_factory=lambda: FakeExecutor(),
+            reminder_scheduler_factory=lambda service: FakeScheduler(),
         )
 
     assert runtime.started == 0
@@ -404,6 +463,7 @@ def test_main_rejects_unavailable_database(temp_directory: Path) -> None:
             runtime_factory=lambda handler, resolved: runtime,
             generator_factory=lambda resolved: FakeGenerator(),
             executor_factory=lambda: FakeExecutor(),
+            reminder_scheduler_factory=lambda service: FakeScheduler(),
         )
 
     assert runtime.started == 0
@@ -443,6 +503,7 @@ def test_close_failure_does_not_block_other_resources(
     runtime = FakeRuntime(order=order, close_error=RuntimeError("RAW-RUNTIME-DETAIL"))
     generator = FakeGenerator(order=order)
     executor = FakeExecutor(order=order)
+    scheduler = FakeScheduler(order=order)
     original_dispose = Database.dispose
 
     def recording_dispose(database: Database) -> None:
@@ -457,9 +518,18 @@ def test_close_failure_does_not_block_other_resources(
             runtime_factory=lambda handler, resolved: runtime,
             generator_factory=lambda resolved: generator,
             executor_factory=lambda: executor,
+            reminder_scheduler_factory=lambda service: scheduler,
         )
 
-    assert order == ["runtime", "generator", "executor", "database"]
+    assert order == [
+        "scheduler-start",
+        "runtime-start",
+        "scheduler",
+        "runtime",
+        "generator",
+        "executor",
+        "database",
+    ]
     assert "RuntimeError" in caplog.text
     assert "RAW-RUNTIME-DETAIL" not in caplog.text
 
@@ -473,6 +543,7 @@ def test_generator_close_failure_does_not_block_database_dispose(
     settings = _settings(database_url=database_url)
     order: list[str] = []
     generator = FakeGenerator(order=order, close_error=RuntimeError("RAW-GENERATOR-DETAIL"))
+    scheduler = FakeScheduler(order=order)
     disposed: list[bool] = []
     original_dispose = Database.dispose
 
@@ -489,9 +560,18 @@ def test_generator_close_failure_does_not_block_database_dispose(
             runtime_factory=lambda handler, resolved: FakeRuntime(order=order),
             generator_factory=lambda resolved: generator,
             executor_factory=lambda: FakeExecutor(order=order),
+            reminder_scheduler_factory=lambda service: scheduler,
         )
 
-    assert order == ["runtime", "generator", "executor", "database"]
+    assert order == [
+        "scheduler-start",
+        "runtime-start",
+        "scheduler",
+        "runtime",
+        "generator",
+        "executor",
+        "database",
+    ]
     assert disposed == [True]
     assert generator.closed == 1
     assert "RAW-GENERATOR-DETAIL" not in caplog.text
@@ -506,6 +586,7 @@ def test_executor_close_failure_does_not_block_generator_or_database(
     order: list[str] = []
     generator = FakeGenerator(order=order)
     executor = FakeExecutor(order=order, close_error=RuntimeError("executor close failed"))
+    scheduler = FakeScheduler(order=order)
     disposed: list[bool] = []
     original_dispose = Database.dispose
 
@@ -521,11 +602,110 @@ def test_executor_close_failure_does_not_block_generator_or_database(
         runtime_factory=lambda handler, resolved: FakeRuntime(order=order),
         generator_factory=lambda resolved: generator,
         executor_factory=lambda: executor,
+        reminder_scheduler_factory=lambda service: scheduler,
     )
 
-    assert order == ["runtime", "generator", "executor", "database"]
+    assert order == [
+        "scheduler-start",
+        "runtime-start",
+        "scheduler",
+        "runtime",
+        "generator",
+        "executor",
+        "database",
+    ]
     assert generator.closed == 1
     assert disposed == [True]
+
+
+def test_scheduler_start_failure_closes_created_resources(
+    migrated_database: tuple[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    order: list[str] = []
+    runtime = FakeRuntime(order=order)
+    generator = FakeGenerator(order=order)
+    executor = FakeExecutor(order=order)
+    scheduler = FakeScheduler(
+        order=order,
+        start_error=RuntimeError("RAW-SCHEDULER-DETAIL"),
+    )
+
+    with (
+        caplog.at_level(logging.WARNING, logger="app.channels.feishu.worker"),
+        pytest.raises(RuntimeError, match="RAW-SCHEDULER-DETAIL"),
+    ):
+        main(
+            settings,
+            runtime_factory=lambda handler, resolved: runtime,
+            generator_factory=lambda resolved: generator,
+            executor_factory=lambda: executor,
+            reminder_scheduler_factory=lambda service: scheduler,
+        )
+
+    assert order == [
+        "scheduler-start",
+        "scheduler",
+        "runtime",
+        "generator",
+        "executor",
+    ]
+    assert runtime.started == 0
+    assert runtime.closed == 1
+    assert generator.closed == 1
+    assert executor.closed == 1
+    assert scheduler.stopped == 1
+    assert "RAW-SCHEDULER-DETAIL" not in caplog.text
+
+
+def test_scheduler_stop_failure_does_not_block_other_resources(
+    migrated_database: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    order: list[str] = []
+    runtime = FakeRuntime(order=order)
+    generator = FakeGenerator(order=order)
+    executor = FakeExecutor(order=order)
+    scheduler = FakeScheduler(
+        order=order,
+        close_error=RuntimeError("RAW-SCHEDULER-DETAIL"),
+    )
+    original_dispose = Database.dispose
+
+    def recording_dispose(database: Database) -> None:
+        order.append("database")
+        original_dispose(database)
+
+    monkeypatch.setattr(Database, "dispose", recording_dispose)
+
+    with caplog.at_level(logging.WARNING, logger="app.channels.feishu.worker"):
+        main(
+            settings,
+            runtime_factory=lambda handler, resolved: runtime,
+            generator_factory=lambda resolved: generator,
+            executor_factory=lambda: executor,
+            reminder_scheduler_factory=lambda service: scheduler,
+        )
+
+    assert order == [
+        "scheduler-start",
+        "runtime-start",
+        "scheduler",
+        "runtime",
+        "generator",
+        "executor",
+        "database",
+    ]
+    assert runtime.closed == 1
+    assert generator.closed == 1
+    assert executor.closed == 1
+    assert "RuntimeError" in caplog.text
+    assert "RAW-SCHEDULER-DETAIL" not in caplog.text
 
 
 def test_create_long_connection_runtime_builds_ws_client(

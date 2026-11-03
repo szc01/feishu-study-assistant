@@ -31,6 +31,7 @@ from app.domain.types import (
     DEFAULT_TIMEZONE,
     CardStatus,
     ProcessedEventStatus,
+    ReminderStatus,
     ReviewSessionStatus,
     ReviewStep,
     SourceStatus,
@@ -263,6 +264,12 @@ class ReviewSession(Base):
             name="ck_review_sessions_step",
         ),
         CheckConstraint("version >= 1", name="ck_review_sessions_version_positive"),
+        ForeignKeyConstraint(
+            ["current_card_id", "user_id"],
+            ["cards.id", "cards.user_id"],
+            name="fk_review_sessions_current_card_id_user_id_cards",
+            ondelete="CASCADE",
+        ),
         Index(
             "uq_review_sessions_active_user",
             "user_id",
@@ -278,11 +285,7 @@ class ReviewSession(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
     )
-    current_card_id: Mapped[str | None] = mapped_column(
-        String(36),
-        ForeignKey("cards.id", ondelete="SET NULL"),
-        nullable=True,
-    )
+    current_card_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     step: Mapped[ReviewStep] = mapped_column(
         SAEnum(
             ReviewStep,
@@ -387,6 +390,11 @@ class Reminder(Base):
             "kind",
             name="uq_reminders_user_date_kind",
         ),
+        CheckConstraint(
+            "status IN ('delivering', 'sent', 'failed')",
+            name="ck_reminders_status",
+        ),
+        CheckConstraint("attempts >= 1", name="ck_reminders_attempts"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -397,10 +405,37 @@ class Reminder(Base):
     )
     local_date: Mapped[date] = mapped_column(Date(), nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[ReminderStatus] = mapped_column(
+        SAEnum(
+            ReminderStatus,
+            native_enum=False,
+            length=16,
+            values_callable=_enum_values,
+            create_constraint=False,
+            validate_strings=True,
+        ),
+        nullable=False,
+        default=ReminderStatus.SENT,
+        server_default=text("'sent'"),
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
+    )
+    last_error_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sent_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,
         default=utc_now,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
         server_default=func.now(),
     )

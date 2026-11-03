@@ -21,6 +21,12 @@ from app.db.session import Database
 from app.domain.cards import GenerateCardsRequest
 from app.domain.types import CardStatus, SourceStatus, utc_now
 from app.services.review_service import ReviewService
+from app.services.review_session_service import (
+    ReviewPrompt,
+    ReviewPromptKind,
+    ReviewSessionService,
+    ReviewSummary,
+)
 
 logger = logging.getLogger("app.services.study_workflow")
 
@@ -40,8 +46,21 @@ NO_PENDING_TEXT = "当前没有草稿。发送学习内容即可生成卡片草�
 NO_ACCEPTABLE_DRAFT_TEXT = "当前没有可接受的草稿。发送学习内容生成卡片草稿。"
 NO_DRAFT_TO_DISCARD_TEXT = "当前没有可丢弃的草稿。"
 DISCARD_ACTIVE_CARDS_TEXT = "该草稿已有部分卡片激活，请发送 /accept 完成激活。"
-ACCEPTED_TEXT = "已激活 {count} 张卡片。发送 /review 开始复习（复习功能将在后续版本提供）。"
+ACCEPTED_TEXT = "已激活 {count} 张卡片。发送 /review 开始复习。"
 DISCARDED_TEXT = "当前草稿已丢弃。"
+NO_DUE_REVIEW_TEXT = "暂无到期卡片。"
+NO_ACTIVE_REVIEW_TEXT = "当前没有进行中的复习，发送 /review 开始复习。"
+NO_REVIEWABLE_CARD_TEXT = "当前复习卡片不可用，发送 /review 重新开始复习。"
+ANSWER_WRONG_STEP_TEXT = "当前无法查看答案，请发送 /review 开始或继续复习。"
+RATE_WRONG_STEP_TEXT = "请先发送 /answer 查看答案，再使用 /1 到 /4 评分。"
+RATE_USAGE_TEXT = "评分命令格式为 /rate 1 到 /rate 4，或直接发送 /1 到 /4。"
+NO_RETRY_TEXT = "当前没有可重试的内容。发送学习内容即可生成卡片草稿。"
+REVIEW_COMPLETED_TEXT = (
+    "本次复习完成。共复习 {reviewed} 张，剩余到期 {remaining} 张。"
+)
+REVIEW_STOPPED_TEXT = (
+    "已结束本次复习。共复习 {reviewed} 张，剩余到期 {remaining} 张。"
+)
 
 
 class StudyWorkflowService:
@@ -51,11 +70,17 @@ class StudyWorkflowService:
         database: Database,
         generator: CardGenerator,
         review_service: ReviewService | None = None,
+        review_session_service: ReviewSessionService | None = None,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         self._database = database
         self._generator = generator
         self._review_service = review_service or ReviewService()
+        self._review_session_service = review_session_service or ReviewSessionService(
+            database=database,
+            review_service=self._review_service,
+            now=now,
+        )
         self._now = now
 
     async def handle_message(
@@ -72,7 +97,7 @@ class StudyWorkflowService:
 
         command = parse_command(stripped)
         if command is not None:
-            return self._handle_command(user_id, command)
+            return await self._handle_command(user_id, command)
         if len(stripped) > _MAX_SOURCE_LENGTH:
             return OutgoingText(text=CONTENT_TOO_LONG_TEXT)
         return await self._handle_content(user_id, message_id, stripped)
@@ -208,7 +233,7 @@ class StudyWorkflowService:
             )
         )
 
-    def _handle_command(self, user_id: str, command: str) -> OutgoingContent:
+    async def _handle_command(self, user_id: str, command: str) -> OutgoingContent:
         if command in {"ping", "help"}:
             return handle_command(f"/{command}")
         if command == "pending":
@@ -217,7 +242,74 @@ class StudyWorkflowService:
             return self._accept(user_id)
         if command == "discard":
             return self._discard(user_id)
+        if command == "review":
+            return self._review(user_id)
+        if command == "answer":
+            return self._answer(user_id)
+        if command in {"1", "2", "3", "4"}:
+            return self._rate(user_id, int(command))
+        if command == "rate":
+            return OutgoingText(text=RATE_USAGE_TEXT)
+        if command.startswith("rate "):
+            parts = command.split()
+            if len(parts) == 2 and parts[1] in {"1", "2", "3", "4"}:
+                return self._rate(user_id, int(parts[1]))
+            return OutgoingText(text=RATE_USAGE_TEXT)
+        if command == "stop":
+            return self._stop(user_id)
+        if command == "retry":
+            return await self._retry(user_id)
         return OutgoingText(text=UNKNOWN_COMMAND_TEXT)
+
+    def _review(self, user_id: str) -> OutgoingContent:
+        prompt = self._review_session_service.start(user_id)
+        return _render_review_prompt(prompt)
+
+    def _answer(self, user_id: str) -> OutgoingContent:
+        prompt = self._review_session_service.reveal(user_id)
+        if prompt.kind is ReviewPromptKind.WRONG_STEP:
+            return OutgoingText(text=ANSWER_WRONG_STEP_TEXT)
+        return _render_review_prompt(prompt)
+
+    def _rate(self, user_id: str, rating: int) -> OutgoingContent:
+        result = self._review_session_service.rate(user_id, rating)
+        if isinstance(result, ReviewSummary):
+            return OutgoingText(
+                text=REVIEW_COMPLETED_TEXT.format(
+                    reviewed=result.reviewed_count,
+                    remaining=result.remaining_due_count,
+                )
+            )
+        if result.kind is ReviewPromptKind.WRONG_STEP:
+            return OutgoingText(text=RATE_WRONG_STEP_TEXT)
+        return _render_review_prompt(result)
+
+    def _stop(self, user_id: str) -> OutgoingContent:
+        summary = self._review_session_service.stop(user_id)
+        if not summary.session_stopped:
+            return OutgoingText(text=NO_ACTIVE_REVIEW_TEXT)
+        return OutgoingText(
+            text=REVIEW_STOPPED_TEXT.format(
+                reviewed=summary.reviewed_count,
+                remaining=summary.remaining_due_count,
+            )
+        )
+
+    async def _retry(self, user_id: str) -> OutgoingContent:
+        with self._database.session() as session:
+            source = session.scalar(
+                select(Source)
+                .where(
+                    Source.user_id == user_id,
+                    Source.status.in_([SourceStatus.PENDING, SourceStatus.FAILED]),
+                )
+                .order_by(Source.created_at.desc(), Source.id.desc())
+                .limit(1)
+            )
+            if source is None:
+                return OutgoingText(text=NO_RETRY_TEXT)
+            source_id = source.id
+        return await self._generate_for_source(source_id, user_id)
 
     def _pending(self, user_id: str) -> OutgoingContent:
         with self._database.session() as session:
@@ -272,7 +364,7 @@ class StudyWorkflowService:
 
     def _discard(self, user_id: str) -> OutgoingContent:
         with self._database.session() as session:
-            source = self._select_latest_drafted_source(session, user_id)
+            source = self._select_latest_open_source(session, user_id)
             if source is None:
                 return OutgoingText(text=NO_DRAFT_TO_DISCARD_TEXT)
             has_active = session.scalar(
@@ -429,6 +521,18 @@ class StudyWorkflowService:
             .limit(1)
         )
 
+    @staticmethod
+    def _select_latest_open_source(session: Session, user_id: str) -> Source | None:
+        return session.scalar(
+            select(Source)
+            .where(
+                Source.user_id == user_id,
+                Source.status.in_([SourceStatus.PENDING, SourceStatus.DRAFTED]),
+            )
+            .order_by(Source.created_at.desc(), Source.id.desc())
+            .limit(1)
+        )
+
     def _mark_source_failed(self, source_id: str, user_id: str) -> None:
         try:
             with self._database.session() as session:
@@ -447,3 +551,33 @@ class StudyWorkflowService:
                 source_id,
                 type(exc).__name__,
             )
+
+
+def _render_review_prompt(prompt: ReviewPrompt) -> OutgoingContent:
+    if prompt.kind in {ReviewPromptKind.QUESTION, ReviewPromptKind.ANSWER}:
+        if prompt.front is None or (
+            prompt.kind is ReviewPromptKind.ANSWER and prompt.back is None
+        ):
+            return OutgoingText(text=NO_REVIEWABLE_CARD_TEXT)
+        progress = (
+            f"进度：已复习 {prompt.reviewed_count} 张，"
+            f"剩余到期 {prompt.remaining_due_count} 张。"
+        )
+        if prompt.kind is ReviewPromptKind.QUESTION:
+            text = (
+                f"{prompt.front}\n\n{progress}\n"
+                "发送 /answer 查看答案，发送 /stop 结束复习。"
+            )
+        else:
+            text = (
+                f"{prompt.front}\n\n答案：{prompt.back}\n\n{progress}\n"
+                "请发送 /1 到 /4 进行评分（1 忘记，2 困难，3 良好，4 简单）。"
+            )
+        return OutgoingText(text=text)
+    if prompt.kind is ReviewPromptKind.NO_DUE:
+        return OutgoingText(text=NO_DUE_REVIEW_TEXT)
+    if prompt.kind is ReviewPromptKind.NO_SESSION:
+        return OutgoingText(text=NO_ACTIVE_REVIEW_TEXT)
+    if prompt.kind is ReviewPromptKind.NO_REVIEWABLE_CARD:
+        return OutgoingText(text=NO_REVIEWABLE_CARD_TEXT)
+    return OutgoingText(text=NO_ACTIVE_REVIEW_TEXT)

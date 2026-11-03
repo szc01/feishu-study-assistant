@@ -10,7 +10,13 @@ HELP_CARD_COMMANDS = (
     "/help - 查看帮助",
     "/pending - 查看当前草稿",
     "/accept - 激活当前草稿",
-    "/discard - 丢弃当前草稿",
+    "/discard - 丢弃当前待生成或草稿",
+    "/retry - 重试待生成或失败的内容",
+    "/review - 开始或继续复习",
+    "/answer - 查看当前卡片答案",
+    "/rate 1-4 - 为当前卡片评分",
+    "/1 到 /4 - 评分快捷命令",
+    "/stop - 结束本次复习",
 )
 DRAFT_SUMMARY_TITLE = "卡片草稿"
 _MAX_SUMMARY_FRONTS = 5
