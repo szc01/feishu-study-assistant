@@ -352,8 +352,9 @@ PR5B 实现 `/review`、`/answer`、`/rate`、`/stop`、`/retry` 命令，以及
 - 启动顺序：`reminder_scheduler.start()` → `runtime.start()`。
 - 关闭顺序：`reminder_scheduler.stop()` → `runtime.close()` → generator close via executor → `executor.close()` → `database.dispose()`。
 - Scheduler 启动失败时会先执行 `shutdown(wait=True)` 清理，再关闭已创建资源；关闭异常只记录类型，不阻断后续释放。
-- CLI 启动路径在主线程安装 `SIGTERM` 处理器，收到信号时抛出内部 `WorkerShutdownRequested`，按上述顺序优雅关闭并返回退出码 0；`Ctrl+C` 返回 130，未预期异常返回 1。平台不支持 `SIGTERM` 时安全跳过。
-- SDK 客户端以 `auto_reconnect=False` 创建：初始 `_connect()` 抛出 `WorkerShutdownRequested` 时 SDK 先断开再重新抛出，异常传给 `main()` 执行统一清理；网络故障不再由 SDK 自动重连，而是以退出码 1 交给进程管理器（systemd `Restart=on-failure` / Compose `restart: unless-stopped`）重启。
+- CLI 启动路径在主线程安装 `SIGTERM` 处理器，首次收到信号时抛出内部 `WorkerShutdownRequested`，按上述顺序优雅关闭并返回退出码 0；重复 SIGTERM 直接返回，不打断正在进行的清理；`Ctrl+C` 返回 130，未预期异常返回 1。平台不支持 `SIGTERM` 时安全跳过。
+- `WorkerShutdownRequested` 继承 `KeyboardInterrupt`，因此不会被 SDK 的 `except Exception` 捕获；初始 `_connect()` 在停止信号下抛出的异常会直接传给 `main()` 执行统一清理。asyncio 会在后台 Task 边界重新抛出 `KeyboardInterrupt` 类异常，SIGTERM 不再被吞掉。
+- SDK 客户端显式以 `auto_reconnect=True` 创建：运行期断线由 SDK 自动重连；只有 `ClientException` 等未处理的致命异常才以退出码 1 退出，交给进程管理器（systemd `Restart=on-failure` / Compose `restart: unless-stopped`）重启。
 
 ### /retry 与 /discard 扩展
 
@@ -492,7 +493,7 @@ systemctl list-timers study-assistant-backup.timer
 sudo systemctl start study-assistant-backup.service
 ```
 
-worker 使用 `KillSignal=SIGTERM` 和 `TimeoutStopSec=90s`；收到 SIGTERM 后按关闭顺序释放 ReminderScheduler、长连接、generator、executor 和数据库，退出码 0，不会触发 `Restart=on-failure`。SDK 自动重连已关闭（`auto_reconnect=False`），连接失败或网络异常以退出码 1 退出，由 `Restart=on-failure` 重启。安装、环境文件、预检、备份验证和卸载步骤见 `deploy/README.md`。Docker 与 systemd 只能选一种。
+worker 使用 `KillSignal=SIGTERM` 和 `TimeoutStopSec=90s`；收到 SIGTERM 后按关闭顺序释放 ReminderScheduler、长连接、generator、executor 和数据库，退出码 0，不会触发 `Restart=on-failure`；重复 SIGTERM 直接返回，不打断清理。SDK 运行期断线由 `auto_reconnect=True` 自动恢复；`WorkerShutdownRequested` 继承 `KeyboardInterrupt`，绕过 SDK 的 `except Exception` 并由 asyncio 在 Task 边界重新抛出。只有 `ClientException` 等未处理的致命异常才以退出码 1 退出并交给 `Restart=on-failure` 重启。安装、环境文件、预检、备份验证和卸载步骤见 `deploy/README.md`。Docker 与 systemd 只能选一种。
 
 ### 飞书应用与真实联调
 

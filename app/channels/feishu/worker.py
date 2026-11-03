@@ -32,9 +32,11 @@ logger = logging.getLogger("app.channels.feishu.worker")
 
 _GENERATOR_CLOSE_TIMEOUT = 10.0
 
+_shutdown_signal_received = False
 
-class WorkerShutdownRequested(Exception):
-    pass
+
+class WorkerShutdownRequested(KeyboardInterrupt):
+    """绕过 SDK 的 except Exception，并由 asyncio 在 Task 边界重新抛出。"""
 
 
 class FeishuRuntime(Protocol):
@@ -132,20 +134,26 @@ def create_long_connection_runtime(
         app_secret=app_secret.get_secret_value(),
         event_handler=dispatcher,
         log_level=LogLevel.WARNING,
-        auto_reconnect=False,
+        auto_reconnect=True,
     )
     return LarkLongConnectionRuntime(ws_client)
 
 
 def _handle_sigterm(_signum: int, _frame: object) -> None:
+    global _shutdown_signal_received
+    if _shutdown_signal_received:
+        return
+    _shutdown_signal_received = True
     raise WorkerShutdownRequested
 
 
 def install_sigterm_handler() -> bool:
+    global _shutdown_signal_received
     if threading.current_thread() is not threading.main_thread():
         return False
     if not hasattr(signal, "SIGTERM"):
         return False
+    _shutdown_signal_received = False
     signal.signal(signal.SIGTERM, _handle_sigterm)
     return True
 

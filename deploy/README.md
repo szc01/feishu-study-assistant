@@ -96,9 +96,9 @@ docker compose restart api worker
 docker compose down
 ```
 
-`docker compose stop` 向 worker 发送 SIGTERM。worker CLI 在主线程安装 SIGTERM 处理器，抛出内部 `WorkerShutdownRequested` 后依次停止 ReminderScheduler、关闭长连接、在 executor 事件循环内关闭 generator、关闭 executor 并释放数据库，正常停止返回退出码 0，不会触发 Docker 的失败重启；`Ctrl+C` 返回 130，未预期异常返回 1。Compose 的 `stop_grace_period` 为 90 秒，为关闭流程留出时间。平台不支持 SIGTERM 时会安全跳过安装。
+`docker compose stop` 向 worker 发送 SIGTERM。worker CLI 在主线程安装 SIGTERM 处理器，首次收到信号时抛出内部 `WorkerShutdownRequested` 后依次停止 ReminderScheduler、关闭长连接、在 executor 事件循环内关闭 generator、关闭 executor 并释放数据库，正常停止返回退出码 0，不会触发 Docker 的失败重启；重复 SIGTERM 直接返回，不打断清理；`Ctrl+C` 返回 130，未预期异常返回 1。Compose 的 `stop_grace_period` 为 90 秒，为关闭流程留出时间。平台不支持 SIGTERM 时会安全跳过安装。
 
-SDK 自动重连已关闭（创建客户端时显式传入 `auto_reconnect=False`）。初始连接失败或运行期网络异常会由 SDK 断开后重新抛出，worker 以退出码 1 退出，由 Compose `restart: unless-stopped` 重新拉起；SIGTERM 仍按正常停止返回 0，不再被 SDK 重连流程吞掉。
+SDK 以 `auto_reconnect=True` 创建，运行期断线由 SDK 自动重连。`WorkerShutdownRequested` 继承 `KeyboardInterrupt`，不会被 SDK 的 `except Exception` 捕获，asyncio 在后台 Task 边界重新抛出该异常，SIGTERM 仍按正常停止返回 0。只有 `ClientException` 等未处理的致命异常才以退出码 1 退出，由 Compose `restart: unless-stopped` 重新拉起。
 
 升级前必须先备份数据库。升级流程：
 
@@ -200,7 +200,7 @@ API 只监听 `127.0.0.1:8000`，健康检查：
 curl --fail http://127.0.0.1:8000/healthz
 ```
 
-worker 使用 `KillSignal=SIGTERM` 和 `TimeoutStopSec=90s`，给在途提醒和关闭流程留出时间。收到 SIGTERM 后 worker 依次停止 ReminderScheduler、关闭长连接、关闭 generator、关闭 executor 并释放数据库，正常返回退出码 0，不会触发 `Restart=on-failure`；`Ctrl+C` 返回 130。SDK 自动重连已关闭（`auto_reconnect=False`），初始连接失败或网络异常会由 SDK 断开后重新抛出，worker 以退出码 1 退出并交给 systemd `Restart=on-failure` 重启。不要额外启动第二个 worker 或第二个 API 实例。
+worker 使用 `KillSignal=SIGTERM` 和 `TimeoutStopSec=90s`，给在途提醒和关闭流程留出时间。收到 SIGTERM 后 worker 依次停止 ReminderScheduler、关闭长连接、关闭 generator、关闭 executor 并释放数据库，正常返回退出码 0，不会触发 `Restart=on-failure`；重复 SIGTERM 直接返回，不打断清理；`Ctrl+C` 返回 130。SDK 以 `auto_reconnect=True` 创建，运行期断线由 SDK 自动重连；`WorkerShutdownRequested` 继承 `KeyboardInterrupt`，绕过 SDK 的 `except Exception`，asyncio 在后台 Task 边界重新抛出，停止信号不会被吞掉。只有 `ClientException` 等未处理的致命异常才以退出码 1 退出并交给 systemd `Restart=on-failure` 重启。不要额外启动第二个 worker 或第二个 API 实例。
 
 ### 4. 安装并验证备份 timer
 
@@ -244,7 +244,7 @@ sudo systemctl daemon-reload
 - 不支持 Serverless、无状态按需实例或自动水平扩容。
 - 停机时先让 worker 完成当前任务；Compose 的 `stop_grace_period` 为 90 秒，systemd 的 `TimeoutStopSec` 为 90 秒。
 - worker CLI 在主线程安装 SIGTERM 处理器，优雅关闭后返回退出码 0；`Ctrl+C` 返回 130；未预期异常返回 1。禁止在子线程中安装信号处理器。
-- SDK 客户端以 `auto_reconnect=False` 创建：连接失败转由进程管理器恢复，避免 SDK 在初始连接阶段吞掉 `WorkerShutdownRequested` 并自动重连。
+- SDK 客户端以 `auto_reconnect=True` 创建：运行期断线由 SDK 自动恢复；`WorkerShutdownRequested` 继承 `KeyboardInterrupt`，绕过 SDK 的 `except Exception`，asyncio 在 Task 边界重新抛出，停止信号不会被吞掉。
 
 ## 飞书应用配置
 
@@ -258,7 +258,7 @@ sudo systemctl daemon-reload
 6. 在私聊中添加机器人，或让用户直接搜索机器人名称发起私聊。当前只处理 `p2p` 私聊文本，群聊消息会被忽略。
 7. 将 App ID 和 App Secret 写入运行环境的 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`，不要写入代码、Compose 文件、systemd unit 或 Git。
 
-长连接由 worker 主动连接飞书，不需要公网回调地址、签名或解密服务。SDK 自动重连已关闭，网络故障由进程管理器（systemd `Restart=on-failure` 或 Compose `restart: unless-stopped`）重启。修改凭据后重启 worker；不要同时启动两个 worker。
+长连接由 worker 主动连接飞书，不需要公网回调地址、签名或解密服务。SDK 运行期断线由 `auto_reconnect=True` 自动重连；只有 `ClientException` 等未处理的致命异常才退出并由进程管理器（systemd `Restart=on-failure` 或 Compose `restart: unless-stopped`）重启。修改凭据后重启 worker；不要同时启动两个 worker。
 
 ## 真实飞书联调
 

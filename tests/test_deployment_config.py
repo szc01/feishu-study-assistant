@@ -326,10 +326,15 @@ def test_docs_restore_procedures_set_database_permissions_to_0600() -> None:
     assert "os.chmod(target, 0o600)" in _read("README.md")
 
 
-def test_docs_describe_disabled_sdk_auto_reconnect() -> None:
+def test_docs_describe_sdk_reconnect_and_shutdown_semantics() -> None:
     for path in ("README.md", "deploy/README.md"):
         text = _read(path)
-        assert "auto_reconnect=False" in text, path
+        assert "auto_reconnect=True" in text, path
+        assert "auto_reconnect=False" not in text, path
+        assert "WorkerShutdownRequested" in text, path
+        assert "KeyboardInterrupt" in text, path
+        assert "Task 边界" in text, path
+        assert "ClientException" in text, path
         assert "Restart=on-failure" in text, path
         assert "restart: unless-stopped" in text, path
 

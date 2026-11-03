@@ -5,6 +5,7 @@ import json
 import logging
 import signal
 import threading
+from collections.abc import Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -75,6 +76,15 @@ def _payload(
             },
         },
     }
+
+
+@pytest.fixture(autouse=True)
+def _reset_shutdown_signal_state() -> Iterator[None]:
+    from app.channels.feishu import worker
+
+    worker._shutdown_signal_received = False
+    yield
+    worker._shutdown_signal_received = False
 
 
 @dataclass
@@ -354,8 +364,22 @@ def test_main_closes_runtime_after_keyboard_interrupt(
 
 
 def test_sigterm_handler_raises_shutdown_request() -> None:
+    from app.channels.feishu import worker
+
     with pytest.raises(WorkerShutdownRequested):
         _handle_sigterm(signal.SIGTERM, None)
+
+    assert worker._shutdown_signal_received is True
+
+
+def test_sigterm_handler_is_idempotent_during_cleanup() -> None:
+    from app.channels.feishu import worker
+
+    with pytest.raises(WorkerShutdownRequested):
+        _handle_sigterm(signal.SIGTERM, None)
+
+    assert _handle_sigterm(signal.SIGTERM, None) is None
+    assert worker._shutdown_signal_received is True
 
 
 def test_main_closes_resources_after_shutdown_request(
@@ -415,8 +439,10 @@ def test_install_sigterm_handler_registers_sigterm(
         return handler
 
     monkeypatch.setattr(worker.signal, "signal", recording_signal)
+    worker._shutdown_signal_received = True
 
     assert install_sigterm_handler() is True
+    assert worker._shutdown_signal_received is False
     assert calls == [(signal.SIGTERM, _handle_sigterm)]
 
 
@@ -869,18 +895,122 @@ def test_create_long_connection_runtime_builds_ws_client(
     assert captured["app_secret"] == "worker-secret"
     assert captured["event_handler"] is not None
     assert captured["log_level"] == LogLevel.WARNING
-    assert captured["auto_reconnect"] is False
+    assert captured["auto_reconnect"] is True
     runtime.start()
     runtime.close()
     database.dispose()
 
 
-def test_real_sdk_start_disconnects_and_reraises_shutdown_without_reconnect(
+def test_worker_shutdown_requested_bypasses_exception_handlers() -> None:
+    assert issubclass(WorkerShutdownRequested, KeyboardInterrupt)
+    assert not issubclass(WorkerShutdownRequested, Exception)
+
+
+def test_real_sdk_start_propagates_shutdown_from_initial_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lark_oapi.ws import client as sdk_client
+
+    event_loop = asyncio.new_event_loop()
+    created_tasks: list[asyncio.Task[Any]] = []
+    disconnect_calls: list[int] = []
+    reconnect_calls: list[int] = []
+    original_create_task = event_loop.create_task
+
+    def recording_create_task(coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        task = original_create_task(coro, **kwargs)
+        created_tasks.append(task)
+        return task
+
+    event_loop.create_task = recording_create_task  # type: ignore[method-assign]
+    monkeypatch.setattr(sdk_client, "loop", event_loop)
+    client = object.__new__(sdk_client.Client)
+    client._auto_reconnect = True
+
+    async def failing_connect() -> None:
+        raise WorkerShutdownRequested
+
+    async def recording_disconnect() -> None:
+        disconnect_calls.append(1)
+
+    async def recording_reconnect() -> None:
+        reconnect_calls.append(1)
+
+    client._connect = failing_connect  # type: ignore[method-assign]
+    client._disconnect = recording_disconnect  # type: ignore[method-assign]
+    client._reconnect = recording_reconnect  # type: ignore[method-assign]
+
+    try:
+        with pytest.raises(WorkerShutdownRequested):
+            client.start()
+    finally:
+        for task in created_tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
+        event_loop.close()
+
+    assert disconnect_calls == []
+    assert reconnect_calls == []
+
+
+def test_background_task_reraises_shutdown_at_task_boundary() -> None:
+    event_loop = asyncio.new_event_loop()
+    exception_contexts: list[dict[str, Any]] = []
+    event_loop.set_exception_handler(
+        lambda _loop, context: exception_contexts.append(context)
+    )
+
+    async def fail_background() -> None:
+        raise WorkerShutdownRequested
+
+    try:
+        task = event_loop.create_task(fail_background())
+
+        with pytest.raises(WorkerShutdownRequested):
+            event_loop.run_until_complete(task)
+
+        assert task.done()
+        assert isinstance(task.exception(), WorkerShutdownRequested)
+        assert exception_contexts == []
+    finally:
+        event_loop.close()
+
+
+def test_receive_message_loop_reconnects_after_disconnect() -> None:
+    from lark_oapi.ws import client as sdk_client
+
+    class BrokenConnection:
+        async def recv(self) -> bytes:
+            raise ConnectionError("connection lost")
+
+    calls: list[str] = []
+    client = object.__new__(sdk_client.Client)
+    client._auto_reconnect = True
+    client._conn = BrokenConnection()
+    client._conn_url = ""
+    client._conn_id = ""
+    client._service_id = ""
+
+    async def recording_disconnect() -> None:
+        calls.append("disconnect")
+
+    async def recording_reconnect() -> None:
+        calls.append("reconnect")
+
+    client._disconnect = recording_disconnect  # type: ignore[method-assign]
+    client._reconnect = recording_reconnect  # type: ignore[method-assign]
+
+    asyncio.run(client._receive_message_loop())
+
+    assert calls == ["disconnect", "reconnect"]
+
+
+def test_main_cleans_up_after_real_sdk_shutdown_signal(
     migrated_database: tuple[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from app.channels.feishu import worker
+    from lark_oapi.ws import client as sdk_client
 
     database_url, _ = migrated_database
     settings = _settings(database_url=database_url)
@@ -899,11 +1029,29 @@ def test_real_sdk_start_disconnects_and_reraises_shutdown_without_reconnect(
 
     monkeypatch.setattr(Database, "dispose", recording_dispose)
 
+    event_loop = asyncio.new_event_loop()
+    created_tasks: list[asyncio.Task[Any]] = []
+    original_create_task = event_loop.create_task
+
+    def recording_create_task(coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        task = original_create_task(coro, **kwargs)
+        created_tasks.append(task)
+        return task
+
+    event_loop.create_task = recording_create_task  # type: ignore[method-assign]
+    monkeypatch.setattr(sdk_client, "loop", event_loop)
+
     def ws_factory(**kwargs: Any) -> Any:
-        client = worker.LarkWsClient(**kwargs)
-        captured["auto_reconnect"] = client._auto_reconnect
+        captured["auto_reconnect"] = kwargs["auto_reconnect"]
+        client = object.__new__(sdk_client.Client)
+        client._auto_reconnect = kwargs["auto_reconnect"]
+        client._conn = None
+        client._conn_url = ""
+        client._conn_id = ""
+        client._service_id = ""
 
         async def failing_connect() -> None:
+            order.append("sdk-connect")
             raise WorkerShutdownRequested
 
         async def recording_disconnect() -> None:
@@ -939,22 +1087,28 @@ def test_real_sdk_start_disconnects_and_reraises_shutdown_without_reconnect(
         runtime.close = recording_close  # type: ignore[method-assign]
         return runtime
 
-    with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
-        main(
-            settings,
-            runtime_factory=runtime_factory,
-            generator_factory=lambda resolved: generator,
-            executor_factory=lambda: executor,
-            reminder_scheduler_factory=lambda service: scheduler,
-        )
+    try:
+        with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
+            main(
+                settings,
+                runtime_factory=runtime_factory,
+                generator_factory=lambda resolved: generator,
+                executor_factory=lambda: executor,
+                reminder_scheduler_factory=lambda service: scheduler,
+            )
+    finally:
+        for task in created_tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
+        event_loop.close()
 
-    assert captured["auto_reconnect"] is False
-    assert disconnect_calls == [1]
+    assert captured["auto_reconnect"] is True
+    assert disconnect_calls == []
     assert reconnect_calls == []
     assert order == [
         "scheduler-start",
         "runtime-start",
-        "sdk-disconnect",
+        "sdk-connect",
         "scheduler",
         "runtime",
         "generator",
