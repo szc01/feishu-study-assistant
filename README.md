@@ -160,8 +160,10 @@ python -m app.channels.feishu.worker
 - 飞书 worker 不启动 Uvicorn、APScheduler 或任何 HTTP 路由。
 - 同一个飞书应用只能运行一个 worker 进程，多进程会重复消费事件和重复回复。
 - `FEISHU_ENABLED=false` 时 worker 会记录明确错误并以非零状态退出，不会建立长连接。
+- worker 启动时会验证数据库连通性和 Alembic head；数据库不可用或未迁移时 worker 会明确失败，不会构造 Feishu Client 或进入长连接。
+- worker 不会自动执行 migration，部署前仍必须显式运行 `alembic upgrade head`。
+- CLI 遇到未预期的运行异常时只记录固定文案和异常类型（`error_type`），不输出 traceback、SDK 原始响应或其他异常详情。
 - worker 收到 `KeyboardInterrupt` 时记录日志并释放数据库连接；lark-oapi 1.7.5 没有公开的停止长连接 API，连接随进程退出由操作系统回收。
-- 数据库迁移仍需在启动前显式执行 `alembic upgrade head`。
 
 ### 命令与消息
 
@@ -180,7 +182,7 @@ python -m app.channels.feishu.worker
 
 每条事件先通过 `processed_events.event_id` 唯一约束领取（claim）：领取成功才继续处理用户落库和命令回复，重复事件直接忽略。处理或发送失败时会删除该事件记录并重新抛出异常，使同一条事件可以再次尝试。
 
-已知风险：claim 成功后、处理完成前如果进程崩溃，该事件不会自动重试，因为当前表只记录事件 ID。PR5 将引入状态、租约或 outbox 来覆盖这个窗口。当前实现也不会在发送失败时无限重试，避免形成重复消息风暴。
+已知风险：claim 成功后、处理完成前如果进程崩溃，该事件不会自动重试，因为当前表只记录事件 ID。PR5 将引入状态、租约或 outbox 来覆盖这个窗口。发送失败自动重试仍属于 PR5 前待处理风险；当前实现不会无限重试，避免形成重复消息风暴。
 
 用户以 `channel=feishu`、`open_id` 作为外部 ID 落库；同一用户再次发消息会更新其 `chat_id`。消息正文、open_id 和 App Secret 不写入应用日志；worker 只记录启动、关闭、事件 ID、处理结果和错误类型。
 

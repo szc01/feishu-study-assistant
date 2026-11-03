@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 from lark_oapi.core.enum import LogLevel
 
@@ -189,6 +192,77 @@ def test_main_rejects_missing_credentials_without_starting_runtime() -> None:
     assert runtime.started == 0
 
 
+def test_main_rejects_unmigrated_database(
+    sqlite_database: tuple[str, Path],
+) -> None:
+    database_url, _ = sqlite_database
+    settings = _settings(database_url=database_url)
+    runtime = FakeRuntime()
+    factory_calls: list[FeishuMessageHandler] = []
+
+    def runtime_factory(
+        handler: FeishuMessageHandler,
+        resolved: Settings,
+    ) -> FakeRuntime:
+        factory_calls.append(handler)
+        return runtime
+
+    with pytest.raises(FeishuWorkerError, match="数据库架构未就绪"):
+        main(settings, runtime_factory=runtime_factory)
+
+    assert factory_calls == []
+    assert runtime.started == 0
+    assert runtime.closed == 0
+
+
+def test_main_rejects_database_stopped_at_old_revision(
+    sqlite_database: tuple[str, Path],
+    alembic_config: Config,
+) -> None:
+    command.upgrade(alembic_config, "0001")
+    database_url, _ = sqlite_database
+    settings = _settings(database_url=database_url)
+    runtime = FakeRuntime()
+
+    with pytest.raises(FeishuWorkerError, match="数据库架构未就绪"):
+        main(settings, runtime_factory=lambda handler, resolved: runtime)
+
+    assert runtime.started == 0
+
+
+def test_main_rejects_unavailable_database(temp_directory: Path) -> None:
+    settings = _settings(database_url=f"sqlite:///{temp_directory.as_posix()}")
+    runtime = FakeRuntime()
+
+    with pytest.raises(FeishuWorkerError, match="数据库不可用"):
+        main(settings, runtime_factory=lambda handler, resolved: runtime)
+
+    assert runtime.started == 0
+
+
+def test_main_disposes_database_when_schema_check_fails(
+    sqlite_database: tuple[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_url, _ = sqlite_database
+    settings = _settings(database_url=database_url)
+    runtime = FakeRuntime()
+    disposed: list[bool] = []
+    original_dispose = Database.dispose
+
+    def recording_dispose(database: Database) -> None:
+        disposed.append(True)
+        original_dispose(database)
+
+    monkeypatch.setattr(Database, "dispose", recording_dispose)
+
+    with pytest.raises(FeishuWorkerError, match="数据库架构未就绪"):
+        main(settings, runtime_factory=lambda handler, resolved: runtime)
+
+    assert disposed == [True]
+    assert runtime.started == 0
+
+
 def test_create_long_connection_runtime_builds_ws_client(
     migrated_database: tuple[str, Any],
 ) -> None:
@@ -354,3 +428,24 @@ def test_run_returns_exit_codes(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(worker, "main", raise_interrupt)
     assert worker._run() == 130
+
+
+def test_run_sanitizes_unexpected_exception(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.channels.feishu import worker
+
+    def raise_runtime_error() -> None:
+        raise RuntimeError("RAW-SDK-DETAIL")
+
+    monkeypatch.setattr(worker, "main", raise_runtime_error)
+
+    with caplog.at_level(logging.ERROR, logger="app.channels.feishu.worker"):
+        result = worker._run()
+
+    assert result == 1
+    assert "飞书 worker 运行失败" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "RAW-SDK-DETAIL" not in caplog.text
+    assert "Traceback" not in caplog.text

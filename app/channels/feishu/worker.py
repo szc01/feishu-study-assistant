@@ -14,7 +14,8 @@ from app.channels.feishu.events import extract_event_id, parse_message_receive_e
 from app.channels.feishu.handler import FeishuMessageHandler
 from app.config import Settings, get_settings
 from app.db.engine import create_engine_from_url
-from app.db.session import Database
+from app.db.migrations import get_alembic_head
+from app.db.session import Database, DatabaseUnavailableError, SchemaRevisionError
 from app.logging import configure_logging
 
 logger = logging.getLogger("app.channels.feishu.worker")
@@ -128,6 +129,13 @@ def main(
     database = Database(create_engine_from_url(resolved_settings.database_url))
     runtime: FeishuRuntime | None = None
     try:
+        try:
+            database.verify_schema(get_alembic_head())
+        except DatabaseUnavailableError:
+            raise FeishuWorkerError("数据库不可用") from None
+        except SchemaRevisionError:
+            raise FeishuWorkerError("数据库架构未就绪") from None
+
         sender = create_feishu_client(
             app_id=app_id,
             app_secret=app_secret.get_secret_value(),
@@ -157,6 +165,9 @@ def _run() -> int:
         return 1
     except KeyboardInterrupt:
         return 130
+    except Exception as exc:
+        logger.error("飞书 worker 运行失败 error_type=%s", type(exc).__name__)
+        return 1
     return 0
 
 
