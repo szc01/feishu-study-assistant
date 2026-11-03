@@ -22,6 +22,8 @@ RUN mkdir -p /app/data \
 
 USER appuser
 
+ENTRYPOINT ["/bin/sh", "-c", "umask 077; exec \"$@\"", "study-assistant"]
+
 EXPOSE 8000
 
 CMD ["uvicorn", "app.main:app", "--workers", "1", "--host", "0.0.0.0", "--port", "8000"]

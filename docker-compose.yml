@@ -20,7 +20,10 @@ services:
   migrate:
     <<: *app
     restart: "no"
-    command: ["alembic", "upgrade", "head"]
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && chmod 600 /app/data/study.db
 
   api:
     <<: *app

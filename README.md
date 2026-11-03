@@ -353,6 +353,7 @@ PR5B 实现 `/review`、`/answer`、`/rate`、`/stop`、`/retry` 命令，以及
 - 关闭顺序：`reminder_scheduler.stop()` → `runtime.close()` → generator close via executor → `executor.close()` → `database.dispose()`。
 - Scheduler 启动失败时会先执行 `shutdown(wait=True)` 清理，再关闭已创建资源；关闭异常只记录类型，不阻断后续释放。
 - CLI 启动路径在主线程安装 `SIGTERM` 处理器，收到信号时抛出内部 `WorkerShutdownRequested`，按上述顺序优雅关闭并返回退出码 0；`Ctrl+C` 返回 130，未预期异常返回 1。平台不支持 `SIGTERM` 时安全跳过。
+- SDK 客户端以 `auto_reconnect=False` 创建：初始 `_connect()` 抛出 `WorkerShutdownRequested` 时 SDK 先断开再重新抛出，异常传给 `main()` 执行统一清理；网络故障不再由 SDK 自动重连，而是以退出码 1 交给进程管理器（systemd `Restart=on-failure` / Compose `restart: unless-stopped`）重启。
 
 ### /retry 与 /discard 扩展
 
@@ -415,7 +416,8 @@ curl --fail http://127.0.0.1:8000/healthz
 ```
 
 - `.env` 只保存在主机，不提交、不写入镜像；所有 Compose 服务共用该 env_file。
-- `migrate` 是一次性服务，执行 `alembic upgrade head`，与 api/worker 共用命名卷 `study-data`；迁移失败时不要启动业务进程。
+- 镜像统一入口为 `sh -c 'umask 077; exec "$@"'`，对 `migrate`、`api`、`worker` 全部生效；新建的 `study.db`、`-wal`、`-shm` 从创建时即为 `0600`，信号和退出码由 `exec` 原样传递。
+- `migrate` 是一次性服务，执行 `alembic upgrade head && chmod 600 /app/data/study.db`，与 api/worker 共用命名卷 `study-data`；迁移失败时不要启动业务进程，`chmod` 同时收紧已有数据库。
 - api/worker 都等待 migrate 成功；worker 不暴露端口，`stop_grace_period` 为 90 秒。
 - 镜像必须使用显式版本标签（示例 `2026.11.03`），禁止 `latest` 策略。
 - 容器健康检查使用 Python `urllib`，不依赖 curl 或 wget；`/healthz` 成功返回 `{"status":"ok"}`，数据库未就绪返回 503。
@@ -474,7 +476,7 @@ docker volume ls | grep study-data
 docker volume inspect weixin-study-assistant_study-data
 ```
 
-不要用宿主机 `./data` 覆盖容器 `/app/data`，也不要把生产卷和开发目录混用。完整恢复流程（停止 api/worker、校验备份、替换数据库、删除旧 WAL/SHM、`alembic current`、启动并冒烟）见 `deploy/README.md`。
+不要用宿主机 `./data` 覆盖容器 `/app/data`，也不要把生产卷和开发目录混用。恢复时必须先停止 api/worker、校验备份、删除旧 WAL/SHM，再复制并原子替换数据库；复制后显式执行 `os.chmod(target, 0o600)`（systemd 流程使用 `chmod 600`），确保备份文件权限不会放宽数据库。完整恢复流程（含 `alembic current`、启动和冒烟）见 `deploy/README.md`。
 
 ### systemd 替代方案
 
@@ -490,7 +492,7 @@ systemctl list-timers study-assistant-backup.timer
 sudo systemctl start study-assistant-backup.service
 ```
 
-worker 使用 `KillSignal=SIGTERM` 和 `TimeoutStopSec=90s`；收到 SIGTERM 后按关闭顺序释放 ReminderScheduler、长连接、generator、executor 和数据库，退出码 0，不会触发 `Restart=on-failure`。安装、环境文件、预检、备份验证和卸载步骤见 `deploy/README.md`。Docker 与 systemd 只能选一种。
+worker 使用 `KillSignal=SIGTERM` 和 `TimeoutStopSec=90s`；收到 SIGTERM 后按关闭顺序释放 ReminderScheduler、长连接、generator、executor 和数据库，退出码 0，不会触发 `Restart=on-failure`。SDK 自动重连已关闭（`auto_reconnect=False`），连接失败或网络异常以退出码 1 退出，由 `Restart=on-failure` 重启。安装、环境文件、预检、备份验证和卸载步骤见 `deploy/README.md`。Docker 与 systemd 只能选一种。
 
 ### 飞书应用与真实联调
 

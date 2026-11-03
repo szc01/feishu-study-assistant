@@ -47,7 +47,7 @@ docker compose build --pull
 docker compose run --rm migrate
 ```
 
-`migrate` 是一次性服务，执行 `alembic upgrade head`，与 api/worker 共用同一个数据卷。迁移成功返回 0；失败时不要继续启动 api/worker，先排查数据库错误。
+`migrate` 是一次性服务，执行 `alembic upgrade head && chmod 600 /app/data/study.db`，与 api/worker 共用同一个数据卷。迁移成功返回 0；失败时不要继续启动 api/worker，先排查数据库错误。镜像统一入口先执行 `umask 077` 再 `exec "$@"`，`migrate`、`api`、`worker` 都生效，新建的 `study.db`、`-wal`、`-shm` 从创建时即为 `0600`；migrate 的 `chmod 600` 同时收紧已有数据库。
 
 ### 3. 运行预检
 
@@ -97,6 +97,8 @@ docker compose down
 ```
 
 `docker compose stop` 向 worker 发送 SIGTERM。worker CLI 在主线程安装 SIGTERM 处理器，抛出内部 `WorkerShutdownRequested` 后依次停止 ReminderScheduler、关闭长连接、在 executor 事件循环内关闭 generator、关闭 executor 并释放数据库，正常停止返回退出码 0，不会触发 Docker 的失败重启；`Ctrl+C` 返回 130，未预期异常返回 1。Compose 的 `stop_grace_period` 为 90 秒，为关闭流程留出时间。平台不支持 SIGTERM 时会安全跳过安装。
+
+SDK 自动重连已关闭（创建客户端时显式传入 `auto_reconnect=False`）。初始连接失败或运行期网络异常会由 SDK 断开后重新抛出，worker 以退出码 1 退出，由 Compose `restart: unless-stopped` 重新拉起；SIGTERM 仍按正常停止返回 0，不再被 SDK 重连流程吞掉。
 
 升级前必须先备份数据库。升级流程：
 
@@ -198,7 +200,7 @@ API 只监听 `127.0.0.1:8000`，健康检查：
 curl --fail http://127.0.0.1:8000/healthz
 ```
 
-worker 使用 `KillSignal=SIGTERM` 和 `TimeoutStopSec=90s`，给在途提醒和关闭流程留出时间。收到 SIGTERM 后 worker 依次停止 ReminderScheduler、关闭长连接、关闭 generator、关闭 executor 并释放数据库，正常返回退出码 0，不会触发 `Restart=on-failure`；`Ctrl+C` 返回 130。不要额外启动第二个 worker 或第二个 API 实例。
+worker 使用 `KillSignal=SIGTERM` 和 `TimeoutStopSec=90s`，给在途提醒和关闭流程留出时间。收到 SIGTERM 后 worker 依次停止 ReminderScheduler、关闭长连接、关闭 generator、关闭 executor 并释放数据库，正常返回退出码 0，不会触发 `Restart=on-failure`；`Ctrl+C` 返回 130。SDK 自动重连已关闭（`auto_reconnect=False`），初始连接失败或网络异常会由 SDK 断开后重新抛出，worker 以退出码 1 退出并交给 systemd `Restart=on-failure` 重启。不要额外启动第二个 worker 或第二个 API 实例。
 
 ### 4. 安装并验证备份 timer
 
@@ -242,6 +244,7 @@ sudo systemctl daemon-reload
 - 不支持 Serverless、无状态按需实例或自动水平扩容。
 - 停机时先让 worker 完成当前任务；Compose 的 `stop_grace_period` 为 90 秒，systemd 的 `TimeoutStopSec` 为 90 秒。
 - worker CLI 在主线程安装 SIGTERM 处理器，优雅关闭后返回退出码 0；`Ctrl+C` 返回 130；未预期异常返回 1。禁止在子线程中安装信号处理器。
+- SDK 客户端以 `auto_reconnect=False` 创建：连接失败转由进程管理器恢复，避免 SDK 在初始连接阶段吞掉 `WorkerShutdownRequested` 并自动重连。
 
 ## 飞书应用配置
 
@@ -255,7 +258,7 @@ sudo systemctl daemon-reload
 6. 在私聊中添加机器人，或让用户直接搜索机器人名称发起私聊。当前只处理 `p2p` 私聊文本，群聊消息会被忽略。
 7. 将 App ID 和 App Secret 写入运行环境的 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`，不要写入代码、Compose 文件、systemd unit 或 Git。
 
-长连接由 worker 主动连接飞书，不需要公网回调地址、签名或解密服务。修改凭据后重启 worker；不要同时启动两个 worker。
+长连接由 worker 主动连接飞书，不需要公网回调地址、签名或解密服务。SDK 自动重连已关闭，网络故障由进程管理器（systemd `Restart=on-failure` 或 Compose `restart: unless-stopped`）重启。修改凭据后重启 worker；不要同时启动两个 worker。
 
 ## 真实飞书联调
 
@@ -303,9 +306,9 @@ docker compose run --rm --no-deps -v "$PWD/backups:/backups:ro" api \
   python -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('PRAGMA integrity_check').fetchone())" \
   /backups/<备份文件名>
 
-# 3. 替换数据库并删除旧 WAL/SHM
+# 3. 替换数据库并删除旧 WAL/SHM，复制后显式收紧为 0600
 docker compose run --rm --no-deps -v "$PWD/backups:/backups:ro" api \
-  python -c "import pathlib,shutil; d=pathlib.Path('/app/data'); [p.unlink(missing_ok=True) for p in (d/'study.db-wal', d/'study.db-shm')]; shutil.copyfile('/backups/<备份文件名>', d/'.study.db.restore'); (d/'.study.db.restore').replace(d/'study.db')"
+  python -c "import os,pathlib,shutil; d=pathlib.Path('/app/data'); target=d/'study.db'; [p.unlink(missing_ok=True) for p in (d/'study.db-wal', d/'study.db-shm')]; restore=d/'.study.db.restore'; shutil.copyfile('/backups/<备份文件名>', restore); os.chmod(restore, 0o600); restore.replace(target); os.chmod(target, 0o600)"
 
 # 4. 确认 revision，再启动
 docker compose run --rm --no-deps api alembic current
@@ -327,6 +330,7 @@ sudo -u study-assistant cp /opt/weixin-study-assistant/backups/<备份文件名>
   /opt/weixin-study-assistant/data/.study.db.restore
 sudo -u study-assistant mv /opt/weixin-study-assistant/data/.study.db.restore \
   /opt/weixin-study-assistant/data/study.db
+sudo -u study-assistant chmod 600 /opt/weixin-study-assistant/data/study.db
 sudo -u study-assistant bash -c \
   'set -a; . /etc/weixin-study-assistant.env; set +a; \
    cd /opt/weixin-study-assistant; .venv/bin/alembic current'

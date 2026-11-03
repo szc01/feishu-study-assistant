@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -93,6 +94,13 @@ def test_migrate_service_runs_alembic_once() -> None:
     assert 'restart: "no"' in block
 
 
+def test_migrate_service_tightens_existing_database_permissions() -> None:
+    block = _compose_service("migrate")
+
+    assert "alembic upgrade head" in block
+    assert "chmod 600 /app/data/study.db" in block
+
+
 def test_api_service_is_single_worker_and_has_healthcheck() -> None:
     block = _compose_service("api")
 
@@ -127,6 +135,21 @@ def test_dockerfile_uses_slim_python_and_non_root_user() -> None:
     assert "COPY . ." not in dockerfile
     assert ".env" not in dockerfile
     assert ":latest" not in dockerfile
+
+
+def test_dockerfile_uses_private_umask_entrypoint() -> None:
+    dockerfile = _read("Dockerfile")
+    entrypoint = next(
+        line for line in dockerfile.splitlines() if line.startswith("ENTRYPOINT ")
+    )
+
+    assert json.loads(entrypoint.removeprefix("ENTRYPOINT ")) == [
+        "/bin/sh",
+        "-c",
+        'umask 077; exec "$@"',
+        "study-assistant",
+    ]
+    assert "PIP_INDEX_URL" not in dockerfile
 
 
 def test_dockerfile_installs_runtime_dependencies_only() -> None:
@@ -289,6 +312,26 @@ def test_docs_require_private_backup_permissions() -> None:
     assert "chmod 700 backups" in combined
     assert "0600" in combined
     assert "0700" in combined
+
+
+def test_docs_restore_procedures_set_database_permissions_to_0600() -> None:
+    deploy = _read("deploy/README.md")
+    docker_restore = deploy.split("### 恢复（Docker Compose）", 1)[1].split(
+        "### 恢复（systemd）", 1
+    )[0]
+    systemd_restore = deploy.split("### 恢复（systemd）", 1)[1].split("### 回滚", 1)[0]
+
+    assert "os.chmod(target, 0o600)" in docker_restore
+    assert "chmod 600 /opt/weixin-study-assistant/data/study.db" in systemd_restore
+    assert "os.chmod(target, 0o600)" in _read("README.md")
+
+
+def test_docs_describe_disabled_sdk_auto_reconnect() -> None:
+    for path in ("README.md", "deploy/README.md"):
+        text = _read(path)
+        assert "auto_reconnect=False" in text, path
+        assert "Restart=on-failure" in text, path
+        assert "restart: unless-stopped" in text, path
 
 
 def test_systemd_units_do_not_embed_secrets() -> None:

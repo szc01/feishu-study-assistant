@@ -132,6 +132,7 @@ def create_long_connection_runtime(
         app_secret=app_secret.get_secret_value(),
         event_handler=dispatcher,
         log_level=LogLevel.WARNING,
+        auto_reconnect=False,
     )
     return LarkLongConnectionRuntime(ws_client)
 

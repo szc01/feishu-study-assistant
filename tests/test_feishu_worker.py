@@ -869,9 +869,99 @@ def test_create_long_connection_runtime_builds_ws_client(
     assert captured["app_secret"] == "worker-secret"
     assert captured["event_handler"] is not None
     assert captured["log_level"] == LogLevel.WARNING
+    assert captured["auto_reconnect"] is False
     runtime.start()
     runtime.close()
     database.dispose()
+
+
+def test_real_sdk_start_disconnects_and_reraises_shutdown_without_reconnect(
+    migrated_database: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.channels.feishu import worker
+
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    order: list[str] = []
+    disconnect_calls: list[int] = []
+    reconnect_calls: list[int] = []
+    captured: dict[str, Any] = {}
+    generator = FakeGenerator(order=order)
+    executor = FakeExecutor(order=order)
+    scheduler = FakeScheduler(order=order)
+    original_dispose = Database.dispose
+
+    def recording_dispose(database: Database) -> None:
+        order.append("database")
+        original_dispose(database)
+
+    monkeypatch.setattr(Database, "dispose", recording_dispose)
+
+    def ws_factory(**kwargs: Any) -> Any:
+        client = worker.LarkWsClient(**kwargs)
+        captured["auto_reconnect"] = client._auto_reconnect
+
+        async def failing_connect() -> None:
+            raise WorkerShutdownRequested
+
+        async def recording_disconnect() -> None:
+            disconnect_calls.append(1)
+            order.append("sdk-disconnect")
+
+        async def recording_reconnect() -> None:
+            reconnect_calls.append(1)
+
+        client._connect = failing_connect  # type: ignore[method-assign]
+        client._disconnect = recording_disconnect  # type: ignore[method-assign]
+        client._reconnect = recording_reconnect  # type: ignore[method-assign]
+        return client
+
+    def runtime_factory(handler: FeishuMessageHandler, resolved: Settings) -> Any:
+        runtime = create_long_connection_runtime(
+            handler,
+            resolved,
+            ws_client_factory=ws_factory,
+        )
+        original_start = runtime.start
+        original_close = runtime.close
+
+        def recording_start() -> None:
+            order.append("runtime-start")
+            original_start()
+
+        def recording_close() -> None:
+            order.append("runtime")
+            original_close()
+
+        runtime.start = recording_start  # type: ignore[method-assign]
+        runtime.close = recording_close  # type: ignore[method-assign]
+        return runtime
+
+    with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
+        main(
+            settings,
+            runtime_factory=runtime_factory,
+            generator_factory=lambda resolved: generator,
+            executor_factory=lambda: executor,
+            reminder_scheduler_factory=lambda service: scheduler,
+        )
+
+    assert captured["auto_reconnect"] is False
+    assert disconnect_calls == [1]
+    assert reconnect_calls == []
+    assert order == [
+        "scheduler-start",
+        "runtime-start",
+        "sdk-disconnect",
+        "scheduler",
+        "runtime",
+        "generator",
+        "executor",
+        "database",
+    ]
+    assert "收到停止信号" in caplog.text
 
 
 def test_create_long_connection_runtime_requires_credentials(
