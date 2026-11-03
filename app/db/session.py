@@ -18,6 +18,10 @@ class SchemaRevisionError(RuntimeError):
     pass
 
 
+class DatabaseNotWritableError(RuntimeError):
+    pass
+
+
 class Database:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
@@ -59,6 +63,24 @@ class Database:
             raise SchemaRevisionError("数据库架构版本缺失")
         if revision != expected_revision:
             raise SchemaRevisionError("数据库架构版本与 Alembic head 不一致")
+
+    def verify_writable(self) -> None:
+        try:
+            connection = self.engine.raw_connection()
+        except (SQLAlchemyError, sqlite3.Error) as exc:
+            raise DatabaseNotWritableError("数据库不可写") from exc
+        try:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute("PRAGMA user_version").fetchone()
+                user_version = int(row[0]) if row is not None else 0
+                connection.execute(f"PRAGMA user_version = {user_version}")
+            finally:
+                connection.rollback()
+        except (SQLAlchemyError, sqlite3.Error, TypeError, ValueError) as exc:
+            raise DatabaseNotWritableError("数据库不可写") from exc
+        finally:
+            connection.close()
 
     def dispose(self) -> None:
         self.engine.dispose()

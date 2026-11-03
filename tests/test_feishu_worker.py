@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import signal
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -21,9 +22,13 @@ from app.channels.feishu.executor import AsyncWorkflowExecutor
 from app.channels.feishu.handler import FeishuMessageHandler
 from app.channels.feishu.worker import (
     LarkLongConnectionRuntime,
+    WorkerShutdownRequested,
     _close_generator,
+    _handle_sigterm,
+    _run_cli,
     create_long_connection_runtime,
     dispatch_message_event,
+    install_sigterm_handler,
     main,
 )
 from app.config import Settings
@@ -346,6 +351,126 @@ def test_main_closes_runtime_after_keyboard_interrupt(
     assert runtime.closed == 1
     assert scheduler.started == 1
     assert scheduler.stopped == 1
+
+
+def test_sigterm_handler_raises_shutdown_request() -> None:
+    with pytest.raises(WorkerShutdownRequested):
+        _handle_sigterm(signal.SIGTERM, None)
+
+
+def test_main_closes_resources_after_shutdown_request(
+    migrated_database: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    order: list[str] = []
+    runtime = FakeRuntime(order=order, error=WorkerShutdownRequested())
+    generator = FakeGenerator(order=order)
+    executor = FakeExecutor(order=order)
+    scheduler = FakeScheduler(order=order)
+    original_dispose = Database.dispose
+
+    def recording_dispose(database: Database) -> None:
+        order.append("database")
+        original_dispose(database)
+
+    monkeypatch.setattr(Database, "dispose", recording_dispose)
+
+    with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
+        main(
+            settings,
+            runtime_factory=lambda handler, resolved: runtime,
+            generator_factory=lambda resolved: generator,
+            executor_factory=lambda: executor,
+            reminder_scheduler_factory=lambda service: scheduler,
+        )
+
+    assert order == [
+        "scheduler-start",
+        "runtime-start",
+        "scheduler",
+        "runtime",
+        "generator",
+        "executor",
+        "database",
+    ]
+    assert scheduler.stopped == 1
+    assert runtime.closed == 1
+    assert generator.closed == 1
+    assert executor.closed == 1
+    assert "收到停止信号" in caplog.text
+
+
+def test_install_sigterm_handler_registers_sigterm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.channels.feishu import worker
+
+    calls: list[tuple[int, object]] = []
+
+    def recording_signal(signum: int, handler: object) -> object:
+        calls.append((signum, handler))
+        return handler
+
+    monkeypatch.setattr(worker.signal, "signal", recording_signal)
+
+    assert install_sigterm_handler() is True
+    assert calls == [(signal.SIGTERM, _handle_sigterm)]
+
+
+def test_install_sigterm_handler_skips_non_main_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.channels.feishu import worker
+
+    calls: list[tuple[int, object]] = []
+    results: list[bool] = []
+
+    def recording_signal(signum: int, handler: object) -> object:
+        calls.append((signum, handler))
+        return handler
+
+    monkeypatch.setattr(worker.signal, "signal", recording_signal)
+
+    thread = threading.Thread(
+        target=lambda: results.append(install_sigterm_handler()),
+    )
+    thread.start()
+    thread.join(timeout=5.0)
+
+    assert results == [False]
+    assert calls == []
+
+
+def test_install_sigterm_handler_skips_when_platform_lacks_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.channels.feishu import worker
+
+    monkeypatch.setattr(worker, "signal", SimpleNamespace())
+
+    assert install_sigterm_handler() is False
+
+
+def test_run_cli_installs_sigterm_handler_before_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.channels.feishu import worker
+
+    order: list[str] = []
+    monkeypatch.setattr(
+        worker,
+        "install_sigterm_handler",
+        lambda: order.append("install"),
+    )
+    monkeypatch.setattr(worker, "_run", lambda: order.append("run") or 0)
+
+    assert _run_cli() == 0
+    assert order == ["install", "run"]
 
 
 def test_main_closes_runtime_when_start_fails(
@@ -885,6 +1010,12 @@ def test_run_returns_exit_codes(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(worker, "main", raise_interrupt)
     assert worker._run() == 130
+
+    def raise_shutdown() -> None:
+        raise WorkerShutdownRequested
+
+    monkeypatch.setattr(worker, "main", raise_shutdown)
+    assert worker._run() == 0
 
 
 def test_run_sanitizes_unexpected_exception(

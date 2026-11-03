@@ -14,6 +14,7 @@ from app.db.engine import create_engine_from_url
 from app.db.migrations import get_alembic_head
 from app.db.session import (
     Database,
+    DatabaseNotWritableError,
     DatabaseUnavailableError,
     SchemaRevisionError,
 )
@@ -85,10 +86,24 @@ def _check_database_schema(database_url: str) -> tuple[bool, str]:
     return True, f"数据库架构 {expected_revision}"
 
 
+def _check_database_writable(database_url: str) -> tuple[bool, str]:
+    database_path = _sqlite_path(database_url)
+    if database_path is None or not database_path.is_file():
+        return False, "数据库不可写"
+    database = Database(create_engine_from_url(database_url))
+    try:
+        database.verify_writable()
+    except (DatabaseNotWritableError, DatabaseUnavailableError):
+        return False, "数据库不可写"
+    finally:
+        database.dispose()
+    return True, "数据库可写"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m scripts.preflight",
-        description="生产部署预检：配置、数据库目录与 Alembic 架构版本。",
+        description="生产部署预检：配置、数据库目录、架构版本与写权限。",
     )
     parser.parse_args(argv)
 
@@ -151,6 +166,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     schema_ok, schema_label = _check_database_schema(settings.database_url)
     failures += _report(schema_ok, schema_label, schema_label)
+
+    writable_ok, writable_label = _check_database_writable(settings.database_url)
+    failures += _report(writable_ok, writable_label, writable_label)
 
     if failures:
         return 1

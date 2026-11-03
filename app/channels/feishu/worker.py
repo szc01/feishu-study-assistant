@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import signal
+import threading
 from collections.abc import Callable
 from typing import Any, Protocol
 
@@ -29,6 +31,10 @@ from app.services.study_workflow import StudyWorkflowService
 logger = logging.getLogger("app.channels.feishu.worker")
 
 _GENERATOR_CLOSE_TIMEOUT = 10.0
+
+
+class WorkerShutdownRequested(Exception):
+    pass
 
 
 class FeishuRuntime(Protocol):
@@ -130,6 +136,19 @@ def create_long_connection_runtime(
     return LarkLongConnectionRuntime(ws_client)
 
 
+def _handle_sigterm(_signum: int, _frame: object) -> None:
+    raise WorkerShutdownRequested
+
+
+def install_sigterm_handler() -> bool:
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    if not hasattr(signal, "SIGTERM"):
+        return False
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    return True
+
+
 def main(
     settings: Settings | None = None,
     *,
@@ -194,6 +213,8 @@ def main(
         reminder_scheduler.start()
         try:
             runtime.start()
+        except WorkerShutdownRequested:
+            logger.info("飞书 worker 收到停止信号，准备关闭")
         except KeyboardInterrupt:
             logger.info("飞书 worker 收到中断信号，准备关闭")
     finally:
@@ -272,6 +293,9 @@ def _close_database(database: Database) -> None:
 def _run() -> int:
     try:
         main()
+    except WorkerShutdownRequested:
+        logger.info("飞书 worker 已按停止信号退出")
+        return 0
     except FeishuWorkerError as exc:
         logger.error("飞书 worker 启动失败：%s", exc)
         return 1
@@ -283,5 +307,10 @@ def _run() -> int:
     return 0
 
 
+def _run_cli() -> int:
+    install_sigterm_handler()
+    return _run()
+
+
 if __name__ == "__main__":
-    raise SystemExit(_run())
+    raise SystemExit(_run_cli())

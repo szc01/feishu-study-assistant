@@ -245,6 +245,52 @@ def test_backup_timer_is_daily_and_persistent() -> None:
     assert _unit_value(text, "WantedBy") == "timers.target"
 
 
+def test_worker_systemd_unit_requests_sigterm_shutdown() -> None:
+    text = _read("deploy/systemd/study-assistant-worker.service")
+
+    assert _unit_value(text, "KillSignal") == "SIGTERM"
+    assert int(_unit_value(text, "TimeoutStopSec").removesuffix("s")) >= 60
+
+
+def test_docs_require_compose_minimum_version() -> None:
+    for path in ("README.md", "deploy/README.md"):
+        text = _read(path)
+        assert "Docker Compose 2.24.0" in text, path
+        assert "或更高" in text, path
+
+
+def test_docs_describe_single_stage_build_and_cache_tradeoff() -> None:
+    combined = "\n".join((_read("README.md"), _read("deploy/README.md")))
+
+    assert "单阶段" in combined
+    assert "缓存" in combined
+    assert "不影响正确性" in combined
+
+
+def test_docs_describe_sigterm_graceful_shutdown() -> None:
+    combined = "\n".join((_read("README.md"), _read("deploy/README.md")))
+
+    assert "SIGTERM" in combined
+    assert "退出码 0" in combined
+    assert "130" in combined
+
+
+def test_docs_describe_database_write_preflight() -> None:
+    combined = "\n".join((_read("README.md"), _read("deploy/README.md")))
+
+    assert "数据库可写" in combined
+    assert "BEGIN IMMEDIATE" in combined
+
+
+def test_docs_require_private_backup_permissions() -> None:
+    combined = "\n".join((_read("README.md"), _read("deploy/README.md")))
+
+    assert "mkdir -m 700 -p backups" in combined
+    assert "chmod 700 backups" in combined
+    assert "0600" in combined
+    assert "0700" in combined
+
+
 def test_systemd_units_do_not_embed_secrets() -> None:
     units = "\n".join(
         _read(f"deploy/systemd/{name}")

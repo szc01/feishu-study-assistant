@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
+import stat
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -76,6 +78,173 @@ def test_backup_creates_verified_copy(
         )
     assert not list(backup_dir.glob(".*.tmp*"))
     assert "OK 备份完成" in _captured(capsys)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 权限位")
+def test_backup_directory_and_file_permissions_are_restricted(
+    temp_directory: Path,
+) -> None:
+    source = temp_directory / "study.db"
+    backup_dir = temp_directory / "backups"
+    _create_source(source)
+
+    result = backup_sqlite.main(
+        [
+            "--source",
+            str(source),
+            "--backup-dir",
+            str(backup_dir),
+        ]
+    )
+
+    assert result == 0
+    backups = _backup_files(backup_dir)
+    assert len(backups) == 1
+    assert stat.S_IMODE(backup_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 权限位")
+def test_existing_backup_directory_is_tightened(temp_directory: Path) -> None:
+    source = temp_directory / "study.db"
+    backup_dir = temp_directory / "backups"
+    backup_dir.mkdir()
+    os.chmod(backup_dir, 0o755)
+    _create_source(source)
+
+    result = backup_sqlite.main(
+        [
+            "--source",
+            str(source),
+            "--backup-dir",
+            str(backup_dir),
+        ]
+    )
+
+    assert result == 0
+    assert stat.S_IMODE(backup_dir.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 权限位")
+def test_temp_backup_file_is_private_before_copy(
+    temp_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = temp_directory / "study.db"
+    backup_dir = temp_directory / "backups"
+    _create_source(source)
+    modes: list[int] = []
+    original_copy = backup_sqlite._copy_database
+
+    def recording_copy(source_path: Path, target_path: Path) -> None:
+        modes.append(stat.S_IMODE(target_path.stat().st_mode))
+        original_copy(source_path, target_path)
+
+    monkeypatch.setattr(backup_sqlite, "_copy_database", recording_copy)
+
+    result = backup_sqlite.main(
+        [
+            "--source",
+            str(source),
+            "--backup-dir",
+            str(backup_dir),
+        ]
+    )
+
+    assert result == 0
+    assert modes == [0o600]
+
+
+def test_failure_path_restores_previous_umask(
+    temp_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = temp_directory / "missing.db"
+    backup_dir = temp_directory / "backups"
+    calls: list[int] = []
+    state = {"value": 0o022}
+
+    def fake_umask(mask: int) -> int:
+        calls.append(mask)
+        previous = state["value"]
+        state["value"] = mask
+        return previous
+
+    monkeypatch.setattr(backup_sqlite.os, "umask", fake_umask)
+
+    assert (
+        backup_sqlite.main(
+            [
+                "--source",
+                str(source),
+                "--backup-dir",
+                str(backup_dir),
+            ]
+        )
+        == 1
+    )
+
+    assert calls == [0o077, 0o022]
+    assert state["value"] == 0o022
+    assert "备份失败：源数据库不存在" in _captured(capsys)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX umask")
+def test_failure_path_restores_real_umask(
+    temp_directory: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = temp_directory / "missing.db"
+    backup_dir = temp_directory / "backups"
+    previous = os.umask(0o022)
+    try:
+        assert (
+            backup_sqlite.main(
+                [
+                    "--source",
+                    str(source),
+                    "--backup-dir",
+                    str(backup_dir),
+                ]
+            )
+            == 1
+        )
+        current = os.umask(0o022)
+        assert current == 0o022
+    finally:
+        os.umask(previous)
+    assert "备份失败：源数据库不存在" in _captured(capsys)
+
+
+def test_backup_fails_when_directory_permissions_cannot_be_set(
+    temp_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = temp_directory / "study.db"
+    backup_dir = temp_directory / "backups"
+    _create_source(source)
+
+    def deny_chmod(_path: object, _mode: int) -> None:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(backup_sqlite.os, "chmod", deny_chmod)
+
+    result = backup_sqlite.main(
+        [
+            "--source",
+            str(source),
+            "--backup-dir",
+            str(backup_dir),
+        ]
+    )
+
+    assert result == 1
+    output = _captured(capsys)
+    assert "备份失败：备份目录权限设置失败" in output
+    assert str(backup_dir) not in output
+    assert "permission denied" not in output
 
 
 def test_backup_includes_committed_wal_data(temp_directory: Path) -> None:

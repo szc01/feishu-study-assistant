@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sqlite3
 import sys
@@ -125,6 +126,26 @@ def _is_expired_backup(
     return created < cutoff
 
 
+def _prepare_backup_directory(backup_dir: Path) -> None:
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(backup_dir, 0o700)
+    except OSError:
+        raise BackupError("备份目录权限设置失败") from None
+
+
+def _create_private_file(path: Path) -> None:
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError:
+        raise BackupError("备份临时文件创建失败") from None
+    try:
+        os.close(descriptor)
+        os.chmod(path, 0o600)
+    except OSError:
+        raise BackupError("备份临时文件权限设置失败") from None
+
+
 def _apply_retention(
     backup_dir: Path,
     *,
@@ -142,28 +163,33 @@ def _apply_retention(
             raise BackupError("清理旧备份失败") from None
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    source: Path = args.source
-    backup_dir: Path = args.backup_dir
-    prefix: str = args.prefix
-    retention_days: int = args.retention_days
-
+def _run_backup(
+    *,
+    source: Path,
+    backup_dir: Path,
+    prefix: str,
+    retention_days: int,
+) -> int:
     if not source.is_file():
         print("备份失败：源数据库不存在", file=sys.stderr)
         return 1
 
     temp_path: Path | None = None
     try:
-        backup_dir.mkdir(parents=True, exist_ok=True)
+        _prepare_backup_directory(backup_dir)
         now = _utc_now()
         final_path = backup_dir / f"{prefix}-{now.strftime(_TIMESTAMP_FORMAT)}.db"
         if final_path.exists():
             raise BackupError("备份目标已存在")
         temp_path = backup_dir / f".{final_path.name}.tmp"
+        _create_private_file(temp_path)
         _copy_database(source, temp_path)
         temp_path.replace(final_path)
         temp_path = None
+        try:
+            os.chmod(final_path, 0o600)
+        except OSError:
+            raise BackupError("备份文件权限设置失败") from None
         _apply_retention(
             backup_dir,
             prefix=prefix,
@@ -182,6 +208,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(f"OK 备份完成 {final_path.name}")
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    previous_umask = os.umask(0o077)
+    try:
+        return _run_backup(
+            source=args.source,
+            backup_dir=args.backup_dir,
+            prefix=args.prefix,
+            retention_days=args.retention_days,
+        )
+    finally:
+        os.umask(previous_umask)
 
 
 if __name__ == "__main__":

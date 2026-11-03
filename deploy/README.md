@@ -10,7 +10,9 @@
 
 ## Docker Compose 首次部署
 
-前置条件：Docker Engine 与 Compose v2。项目根目录包含 `Dockerfile`、`docker-compose.yml` 和 `deploy/production.env.example`。
+前置条件：Docker Engine，以及 **Docker Compose 2.24.0 或更高版本**。Compose 文件使用 `env_file.required` 和 `service_completed_successfully` 等较新语法，不要降级为旧语法。项目根目录包含 `Dockerfile`、`docker-compose.yml` 和 `deploy/production.env.example`。
+
+当前 `Dockerfile` 是单阶段构建；依赖安装层位于 `COPY app` 之后，app 代码变化会使依赖缓存层失效并重新执行 `pip install`。这是已知的构建效率问题，不影响正确性，本轮不改为多阶段构建。
 
 ### 1. 准备生产配置
 
@@ -55,7 +57,7 @@ docker compose run --rm migrate
 docker compose run --rm --no-deps api python -m scripts.preflight
 ```
 
-预检会逐项输出 `OK`/`FAIL`，包括生产环境、LLM 配置、飞书配置、数据库目录可写性、数据库连接和 Alembic head。任意一项失败时退出码为 1，且输出不包含密钥内容。
+预检会逐项输出 `OK`/`FAIL`，包括生产环境、LLM 配置、飞书配置、数据库目录可写性、数据库连接和 Alembic head。架构校验通过后会执行只读安全的写锁探测：`BEGIN IMMEDIATE` 后在事务内写回 `PRAGMA user_version` 原值并立即 rollback，不写入业务数据；只读数据库、只读卷或文件权限不足会输出 `FAIL 数据库不可写`。任意一项失败时退出码为 1，且输出不包含密钥、数据库路径、SQL 或 SQLite 原始异常。
 
 ### 4. 启动 api 与 worker
 
@@ -94,6 +96,8 @@ docker compose restart api worker
 docker compose down
 ```
 
+`docker compose stop` 向 worker 发送 SIGTERM。worker CLI 在主线程安装 SIGTERM 处理器，抛出内部 `WorkerShutdownRequested` 后依次停止 ReminderScheduler、关闭长连接、在 executor 事件循环内关闭 generator、关闭 executor 并释放数据库，正常停止返回退出码 0，不会触发 Docker 的失败重启；`Ctrl+C` 返回 130，未预期异常返回 1。Compose 的 `stop_grace_period` 为 90 秒，为关闭流程留出时间。平台不支持 SIGTERM 时会安全跳过安装。
+
 升级前必须先备份数据库。升级流程：
 
 ```bash
@@ -118,7 +122,8 @@ docker volume inspect weixin-study-assistant_study-data
 不要把宿主机的 `./data` 直接覆盖到容器 `/app/data`，也不要把生产卷和本地开发目录混用。使用在线备份命令：
 
 ```bash
-mkdir -p backups
+mkdir -m 700 -p backups
+chmod 700 backups
 docker compose run --rm --no-deps \
   -v "$PWD/backups:/backups" \
   api python -m scripts.backup_sqlite \
@@ -127,7 +132,7 @@ docker compose run --rm --no-deps \
   --retention-days 14
 ```
 
-备份脚本使用 SQLite 在线备份 API，不直接复制正在写入的数据库文件；它先写临时文件、校验 `PRAGMA integrity_check` 和关键表，再原子重命名，并只清理文件名匹配 `study-assistant-<UTC 时间戳>.db` 的过期备份。Docker 部署可用宿主机 cron 或 systemd timer 定时执行上述命令；systemd 部署使用随仓库提供的备份 timer。
+备份脚本使用 SQLite 在线备份 API，不直接复制正在写入的数据库文件；它先写临时文件、校验 `PRAGMA integrity_check` 和关键表，再原子重命名，并只清理文件名匹配 `study-assistant-<UTC 时间戳>.db` 的过期备份。CLI 运行期间设置 `umask 077` 并在 finally 中恢复；备份目录创建及已存在时都强制 `0700`，临时文件以 `0600` 创建，rename 后再次 chmod `0600`。Docker 部署可用宿主机 cron 或 systemd timer 定时执行上述命令；systemd 部署使用随仓库提供的备份 timer。
 
 ## systemd 部署（替代 Docker）
 
@@ -138,8 +143,9 @@ docker compose run --rm --no-deps \
 ```bash
 sudo useradd --system --home /opt/weixin-study-assistant \
   --shell /usr/sbin/nologin study-assistant
-sudo mkdir -p /opt/weixin-study-assistant/data \
-  /opt/weixin-study-assistant/backups
+sudo mkdir -p /opt/weixin-study-assistant/data
+sudo mkdir -m 700 -p /opt/weixin-study-assistant/backups
+sudo chmod 700 /opt/weixin-study-assistant/backups
 sudo chown -R study-assistant:study-assistant /opt/weixin-study-assistant
 ```
 
@@ -192,7 +198,7 @@ API 只监听 `127.0.0.1:8000`，健康检查：
 curl --fail http://127.0.0.1:8000/healthz
 ```
 
-worker 使用 `TimeoutStopSec=90s`，给在途提醒和关闭流程留出时间。不要额外启动第二个 worker 或第二个 API 实例。
+worker 使用 `KillSignal=SIGTERM` 和 `TimeoutStopSec=90s`，给在途提醒和关闭流程留出时间。收到 SIGTERM 后 worker 依次停止 ReminderScheduler、关闭长连接、关闭 generator、关闭 executor 并释放数据库，正常返回退出码 0，不会触发 `Restart=on-failure`；`Ctrl+C` 返回 130。不要额外启动第二个 worker 或第二个 API 实例。
 
 ### 4. 安装并验证备份 timer
 
@@ -201,10 +207,11 @@ sudo systemctl enable --now study-assistant-backup.timer
 systemctl list-timers study-assistant-backup.timer
 sudo systemctl start study-assistant-backup.service
 sudo journalctl -u study-assistant-backup.service -n 50 --no-pager
+ls -ld /opt/weixin-study-assistant/backups
 ls -l /opt/weixin-study-assistant/backups
 ```
 
-timer 默认每天 03:15 UTC 执行，`Persistent=true` 会在主机停机后补跑。备份目录必须位于持久化磁盘，并按“隐私与安全”一节限制权限。
+timer 默认每天 03:15 UTC 执行，`Persistent=true` 会在主机停机后补跑。备份目录必须位于持久化磁盘，权限为 `0700`；脚本以 `umask 077` 运行，备份文件为 `0600`。用 `stat -c '%a %n'` 核对目录和文件权限。
 
 ### 5. 查看日志与卸载
 
@@ -234,6 +241,7 @@ sudo systemctl daemon-reload
 - `ReminderScheduler` 只在 worker 进程内创建，FastAPI 不启动 APScheduler。
 - 不支持 Serverless、无状态按需实例或自动水平扩容。
 - 停机时先让 worker 完成当前任务；Compose 的 `stop_grace_period` 为 90 秒，systemd 的 `TimeoutStopSec` 为 90 秒。
+- worker CLI 在主线程安装 SIGTERM 处理器，优雅关闭后返回退出码 0；`Ctrl+C` 返回 130；未预期异常返回 1。禁止在子线程中安装信号处理器。
 
 ## 飞书应用配置
 
@@ -279,6 +287,8 @@ sudo systemctl daemon-reload
 
 - 统一使用 `scripts.backup_sqlite`，不要直接复制正在写入的 `study.db`。
 - 默认保留 14 天，可用 `--retention-days` 调整；脚本只删除匹配当前前缀和时间戳格式的备份，不删除未知文件。
+- CLI 设置 `umask 077` 并在 finally 中恢复；备份目录创建时使用 `0700`，已存在时也会显式 chmod `0700`，失败则返回固定错误。
+- 临时备份文件以 `0600` 创建，避免先写入敏感数据再改权限；最终 rename 后再次 chmod `0600`。
 - 备份文件包含学习内容、用户 open_id、聊天 ID 等敏感数据，必须放在受限目录。
 - 每日备份只能降低风险，不能替代升级、回滚前的临时备份。
 
@@ -340,6 +350,8 @@ sudo systemctl start study-assistant-api.service study-assistant-worker.service
 | 长连接没有收到任何事件 | 未启用长连接、未订阅 `im.message.receive_v1`、权限未审核、应用未安装、不是私聊 | 逐项检查飞书控制台和 worker 日志 |
 | 日志出现 `database is locked` | 存在长事务、外部 sqlite 写入或运行了多套进程 | 停止额外进程，避免手工写库，等待 `busy_timeout`；备份使用在线备份脚本 |
 | 备份失败，提示完整性校验未通过 | 源数据库损坏或备份期间异常 | 停止写入，检查源库 `PRAGMA integrity_check`，保留现场并恢复最近可用备份 |
+| 备份失败，提示“备份目录权限设置失败” | 备份目录属于其他用户、只读挂载或无法 chmod | 使用服务用户执行 `mkdir -m 700 -p backups && chmod 700 backups`，确认目录在可写磁盘上 |
+| 预检输出“FAIL 数据库不可写” | 数据库文件只读、卷以只读方式挂载或运行用户无写权限 | 修正文件/卷写权限后重跑预检；不要用只读副本启动 worker |
 
 ## 隐私与安全
 

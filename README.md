@@ -352,6 +352,7 @@ PR5B 实现 `/review`、`/answer`、`/rate`、`/stop`、`/retry` 命令，以及
 - 启动顺序：`reminder_scheduler.start()` → `runtime.start()`。
 - 关闭顺序：`reminder_scheduler.stop()` → `runtime.close()` → generator close via executor → `executor.close()` → `database.dispose()`。
 - Scheduler 启动失败时会先执行 `shutdown(wait=True)` 清理，再关闭已创建资源；关闭异常只记录类型，不阻断后续释放。
+- CLI 启动路径在主线程安装 `SIGTERM` 处理器，收到信号时抛出内部 `WorkerShutdownRequested`，按上述顺序优雅关闭并返回退出码 0；`Ctrl+C` 返回 130，未预期异常返回 1。平台不支持 `SIGTERM` 时安全跳过。
 
 ### /retry 与 /discard 扩展
 
@@ -392,6 +393,10 @@ curl http://127.0.0.1:8000/healthz
 
 生产部署只支持单机 SQLite，并强制：一个 FastAPI 进程（`--workers 1`）、一个飞书 worker 进程、一个 `ReminderScheduler`（只在 worker 内运行）。**Docker Compose 与 systemd 二选一**，不能同时运行两套 api/worker，也不要把 worker 扩容；重复进程会重复消费飞书事件、重复回复和重复发送提醒。
 
+Docker 部署要求 **Docker Compose 2.24.0 或更高版本**（使用 `env_file.required` 和 `service_completed_successfully` 等语法），不要降级为旧版 Compose 语法。
+
+当前 `Dockerfile` 为**单阶段**构建。依赖安装层位于 `COPY app` 之后，因此 app 代码变化会使依赖缓存层失效并重新执行 `pip install`；这是已知构建效率问题，不影响正确性，后续可再评估多阶段优化。
+
 完整操作手册见 [`deploy/README.md`](deploy/README.md)，真实飞书联调见 [`deploy/feishu-smoke-test.md`](deploy/feishu-smoke-test.md)。
 
 ### Docker Compose 首次部署
@@ -431,7 +436,7 @@ docker compose run --rm --no-deps api python -m scripts.preflight
 python -m scripts.preflight
 ```
 
-逐项输出 `OK`/`FAIL`：`APP_ENV=production`、非空 `DATABASE_URL`、`CARD_GENERATOR_PROVIDER=llm`、`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`、`FEISHU_ENABLED=true`、`FEISHU_APP_ID` / `FEISHU_APP_SECRET`、数据库目录可写、数据库连接和 Alembic head。任意失败退出 1；输出不包含密钥内容。预检不访问飞书或真实模型。
+逐项输出 `OK`/`FAIL`：`APP_ENV=production`、非空 `DATABASE_URL`、`CARD_GENERATOR_PROVIDER=llm`、`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`、`FEISHU_ENABLED=true`、`FEISHU_APP_ID` / `FEISHU_APP_SECRET`、数据库目录可写、数据库连接和 Alembic head。架构校验通过后还会执行只读安全的写锁探测：`BEGIN IMMEDIATE` 后在事务内写回 `PRAGMA user_version` 原值并立即 rollback，不写入业务数据；可写时输出 `OK 数据库可写`，只读数据库、只读卷或权限不足会输出 `FAIL 数据库不可写`。任意失败退出 1；输出不包含密钥、数据库路径、SQL 或 SQLite 原始异常。预检不访问飞书或真实模型。
 
 ### 停止、重启与升级
 
@@ -452,7 +457,8 @@ docker compose up -d --no-deps --force-recreate api worker
 ### SQLite 备份与恢复
 
 ```bash
-mkdir -p backups
+mkdir -m 700 -p backups
+chmod 700 backups
 docker compose run --rm --no-deps \
   -v "$PWD/backups:/backups" \
   api python -m scripts.backup_sqlite \
@@ -461,7 +467,7 @@ docker compose run --rm --no-deps \
   --retention-days 14
 ```
 
-脚本使用 SQLite 在线备份 API，先写临时文件，校验 `PRAGMA integrity_check` 和关键表后原子重命名；默认保留 14 天，只删除匹配 `study-assistant-<UTC 时间戳>.db` 的旧备份，不删除未知文件。Compose 命名卷通常为 `weixin-study-assistant_study-data`：
+脚本使用 SQLite 在线备份 API，先写临时文件，校验 `PRAGMA integrity_check` 和关键表后原子重命名；默认保留 14 天，只删除匹配 `study-assistant-<UTC 时间戳>.db` 的旧备份，不删除未知文件。运行期间脚本设置 `umask 077` 并在结束时恢复，备份目录强制 `0700`，临时文件创建即 `0600`，最终文件 rename 后再次 chmod `0600`。Compose 命名卷通常为 `weixin-study-assistant_study-data`：
 
 ```bash
 docker volume ls | grep study-data
@@ -484,7 +490,7 @@ systemctl list-timers study-assistant-backup.timer
 sudo systemctl start study-assistant-backup.service
 ```
 
-worker 的 `TimeoutStopSec=90s`。安装、环境文件、预检、备份验证和卸载步骤见 `deploy/README.md`。Docker 与 systemd 只能选一种。
+worker 使用 `KillSignal=SIGTERM` 和 `TimeoutStopSec=90s`；收到 SIGTERM 后按关闭顺序释放 ReminderScheduler、长连接、generator、executor 和数据库，退出码 0，不会触发 `Restart=on-failure`。安装、环境文件、预检、备份验证和卸载步骤见 `deploy/README.md`。Docker 与 systemd 只能选一种。
 
 ### 飞书应用与真实联调
 
