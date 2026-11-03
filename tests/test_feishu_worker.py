@@ -12,6 +12,7 @@ from alembic.config import Config
 from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 from lark_oapi.core.enum import LogLevel
 
+from app.channels.base import OutgoingText
 from app.channels.feishu.errors import FeishuWorkerError
 from app.channels.feishu.handler import FeishuMessageHandler
 from app.channels.feishu.worker import (
@@ -67,7 +68,9 @@ def _payload(
 
 @dataclass
 class FakeRuntime:
+    order: list[str] | None = None
     error: BaseException | None = None
+    close_error: BaseException | None = None
     started: int = 0
     closed: int = 0
 
@@ -78,6 +81,44 @@ class FakeRuntime:
 
     def close(self) -> None:
         self.closed += 1
+        if self.order is not None:
+            self.order.append("runtime")
+        if self.close_error is not None:
+            raise self.close_error
+
+
+@dataclass
+class FakeGenerator:
+    order: list[str] | None = None
+    close_error: BaseException | None = None
+    closed: int = 0
+
+    async def generate(self, request: Any) -> Any:
+        raise AssertionError("generate must not be called in worker lifecycle tests")
+
+    async def close(self) -> None:
+        self.closed += 1
+        if self.order is not None:
+            self.order.append("generator")
+        if self.close_error is not None:
+            raise self.close_error
+
+
+@dataclass
+class FakeExecutor:
+    order: list[str] | None = None
+    close_error: BaseException | None = None
+    closed: int = 0
+
+    def submit(self, coro: Any) -> Any:
+        raise AssertionError("submit must not be called in worker lifecycle tests")
+
+    def close(self) -> None:
+        self.closed += 1
+        if self.order is not None:
+            self.order.append("executor")
+        if self.close_error is not None:
+            raise self.close_error
 
 
 @dataclass
@@ -105,6 +146,17 @@ class DummySender:
         pass
 
 
+class DummyWorkflow:
+    async def handle_message(
+        self,
+        user_id: str,
+        chat_id: str,
+        message_id: str,
+        text: str,
+    ) -> OutgoingText:
+        return OutgoingText(text="ok")
+
+
 def test_main_rejects_disabled_feishu() -> None:
     settings = _settings(feishu_enabled=False)
     runtime = FakeRuntime()
@@ -116,20 +168,22 @@ def test_main_rejects_disabled_feishu() -> None:
     assert runtime.closed == 0
 
 
-def test_main_constructs_handler_and_closes_runtime(
+def test_main_constructs_handler_and_closes_everything_in_order(
     migrated_database: tuple[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     database_url, _ = migrated_database
     settings = _settings(database_url=database_url)
-    runtime = FakeRuntime()
+    order: list[str] = []
+    runtime = FakeRuntime(order=order)
+    generator = FakeGenerator(order=order)
+    executor = FakeExecutor(order=order)
     captured: dict[str, Any] = {}
-    disposed: list[bool] = []
     original_dispose = Database.dispose
 
     def recording_dispose(database: Database) -> None:
-        disposed.append(True)
+        order.append("database")
         original_dispose(database)
 
     monkeypatch.setattr(Database, "dispose", recording_dispose)
@@ -143,13 +197,20 @@ def test_main_constructs_handler_and_closes_runtime(
         return runtime
 
     with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
-        main(settings, runtime_factory=runtime_factory)
+        main(
+            settings,
+            runtime_factory=runtime_factory,
+            generator_factory=lambda resolved: generator,
+            executor_factory=lambda: executor,
+        )
 
     assert isinstance(captured["handler"], FeishuMessageHandler)
     assert captured["settings"] is settings
     assert runtime.started == 1
     assert runtime.closed == 1
-    assert disposed == [True]
+    assert generator.closed == 1
+    assert executor.closed == 1
+    assert order == ["runtime", "executor", "generator", "database"]
     assert "飞书 worker 启动" in caplog.text
     assert "飞书 worker 已关闭" in caplog.text
     assert "worker-secret" not in caplog.text
@@ -162,7 +223,12 @@ def test_main_closes_runtime_after_keyboard_interrupt(
     settings = _settings(database_url=database_url)
     runtime = FakeRuntime(error=KeyboardInterrupt())
 
-    main(settings, runtime_factory=lambda handler, resolved: runtime)
+    main(
+        settings,
+        runtime_factory=lambda handler, resolved: runtime,
+        generator_factory=lambda resolved: FakeGenerator(),
+        executor_factory=lambda: FakeExecutor(),
+    )
 
     assert runtime.started == 1
     assert runtime.closed == 1
@@ -174,11 +240,20 @@ def test_main_closes_runtime_when_start_fails(
     database_url, _ = migrated_database
     settings = _settings(database_url=database_url)
     runtime = FakeRuntime(error=RuntimeError("sdk failure"))
+    generator = FakeGenerator()
+    executor = FakeExecutor()
 
     with pytest.raises(RuntimeError, match="sdk failure"):
-        main(settings, runtime_factory=lambda handler, resolved: runtime)
+        main(
+            settings,
+            runtime_factory=lambda handler, resolved: runtime,
+            generator_factory=lambda resolved: generator,
+            executor_factory=lambda: executor,
+        )
 
     assert runtime.closed == 1
+    assert generator.closed == 1
+    assert executor.closed == 1
 
 
 def test_main_rejects_missing_credentials_without_starting_runtime() -> None:
@@ -198,19 +273,36 @@ def test_main_rejects_unmigrated_database(
     database_url, _ = sqlite_database
     settings = _settings(database_url=database_url)
     runtime = FakeRuntime()
-    factory_calls: list[FeishuMessageHandler] = []
+    generator_calls: list[Settings] = []
+    executor_calls: list[bool] = []
+    runtime_calls: list[FeishuMessageHandler] = []
 
     def runtime_factory(
         handler: FeishuMessageHandler,
         resolved: Settings,
     ) -> FakeRuntime:
-        factory_calls.append(handler)
+        runtime_calls.append(handler)
         return runtime
 
-    with pytest.raises(FeishuWorkerError, match="数据库架构未就绪"):
-        main(settings, runtime_factory=runtime_factory)
+    def generator_factory(resolved: Settings) -> FakeGenerator:
+        generator_calls.append(resolved)
+        return FakeGenerator()
 
-    assert factory_calls == []
+    def executor_factory() -> FakeExecutor:
+        executor_calls.append(True)
+        return FakeExecutor()
+
+    with pytest.raises(FeishuWorkerError, match="数据库架构未就绪"):
+        main(
+            settings,
+            runtime_factory=runtime_factory,
+            generator_factory=generator_factory,
+            executor_factory=executor_factory,
+        )
+
+    assert generator_calls == []
+    assert executor_calls == []
+    assert runtime_calls == []
     assert runtime.started == 0
     assert runtime.closed == 0
 
@@ -225,7 +317,12 @@ def test_main_rejects_database_stopped_at_old_revision(
     runtime = FakeRuntime()
 
     with pytest.raises(FeishuWorkerError, match="数据库架构未就绪"):
-        main(settings, runtime_factory=lambda handler, resolved: runtime)
+        main(
+            settings,
+            runtime_factory=lambda handler, resolved: runtime,
+            generator_factory=lambda resolved: FakeGenerator(),
+            executor_factory=lambda: FakeExecutor(),
+        )
 
     assert runtime.started == 0
 
@@ -235,7 +332,12 @@ def test_main_rejects_unavailable_database(temp_directory: Path) -> None:
     runtime = FakeRuntime()
 
     with pytest.raises(FeishuWorkerError, match="数据库不可用"):
-        main(settings, runtime_factory=lambda handler, resolved: runtime)
+        main(
+            settings,
+            runtime_factory=lambda handler, resolved: runtime,
+            generator_factory=lambda resolved: FakeGenerator(),
+            executor_factory=lambda: FakeExecutor(),
+        )
 
     assert runtime.started == 0
 
@@ -263,12 +365,112 @@ def test_main_disposes_database_when_schema_check_fails(
     assert runtime.started == 0
 
 
+def test_close_failure_does_not_block_other_resources(
+    migrated_database: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    order: list[str] = []
+    runtime = FakeRuntime(order=order, close_error=RuntimeError("RAW-RUNTIME-DETAIL"))
+    generator = FakeGenerator(order=order)
+    executor = FakeExecutor(order=order)
+    original_dispose = Database.dispose
+
+    def recording_dispose(database: Database) -> None:
+        order.append("database")
+        original_dispose(database)
+
+    monkeypatch.setattr(Database, "dispose", recording_dispose)
+
+    with caplog.at_level(logging.WARNING, logger="app.channels.feishu.worker"):
+        main(
+            settings,
+            runtime_factory=lambda handler, resolved: runtime,
+            generator_factory=lambda resolved: generator,
+            executor_factory=lambda: executor,
+        )
+
+    assert order == ["runtime", "executor", "generator", "database"]
+    assert "RuntimeError" in caplog.text
+    assert "RAW-RUNTIME-DETAIL" not in caplog.text
+
+
+def test_generator_close_failure_does_not_block_database_dispose(
+    migrated_database: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    order: list[str] = []
+    generator = FakeGenerator(order=order, close_error=RuntimeError("RAW-GENERATOR-DETAIL"))
+    disposed: list[bool] = []
+    original_dispose = Database.dispose
+
+    def recording_dispose(database: Database) -> None:
+        order.append("database")
+        disposed.append(True)
+        original_dispose(database)
+
+    monkeypatch.setattr(Database, "dispose", recording_dispose)
+
+    with caplog.at_level(logging.WARNING, logger="app.channels.feishu.worker"):
+        main(
+            settings,
+            runtime_factory=lambda handler, resolved: FakeRuntime(order=order),
+            generator_factory=lambda resolved: generator,
+            executor_factory=lambda: FakeExecutor(order=order),
+        )
+
+    assert order == ["runtime", "executor", "generator", "database"]
+    assert disposed == [True]
+    assert "RAW-GENERATOR-DETAIL" not in caplog.text
+
+
+def test_executor_close_failure_does_not_block_generator_or_database(
+    migrated_database: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_url, _ = migrated_database
+    settings = _settings(database_url=database_url)
+    order: list[str] = []
+    generator = FakeGenerator(order=order)
+    executor = FakeExecutor(order=order, close_error=RuntimeError("executor close failed"))
+    disposed: list[bool] = []
+    original_dispose = Database.dispose
+
+    def recording_dispose(database: Database) -> None:
+        order.append("database")
+        disposed.append(True)
+        original_dispose(database)
+
+    monkeypatch.setattr(Database, "dispose", recording_dispose)
+
+    main(
+        settings,
+        runtime_factory=lambda handler, resolved: FakeRuntime(order=order),
+        generator_factory=lambda resolved: generator,
+        executor_factory=lambda: executor,
+    )
+
+    assert order == ["runtime", "executor", "generator", "database"]
+    assert generator.closed == 1
+    assert disposed == [True]
+
+
 def test_create_long_connection_runtime_builds_ws_client(
     migrated_database: tuple[str, Any],
 ) -> None:
     database_url, _ = migrated_database
     database = Database(create_engine_from_url(database_url))
-    handler = FeishuMessageHandler(database=database, sender=DummySender())
+    handler = FeishuMessageHandler(
+        database=database,
+        sender=DummySender(),
+        workflow=DummyWorkflow(),
+        executor=FakeExecutor(),
+    )
     settings = _settings()
     captured: dict[str, Any] = {}
 
@@ -304,7 +506,12 @@ def test_create_long_connection_runtime_requires_credentials(
 ) -> None:
     database_url, _ = migrated_database
     database = Database(create_engine_from_url(database_url))
-    handler = FeishuMessageHandler(database=database, sender=DummySender())
+    handler = FeishuMessageHandler(
+        database=database,
+        sender=DummySender(),
+        workflow=DummyWorkflow(),
+        executor=FakeExecutor(),
+    )
     settings = _settings()
     settings.feishu_app_id = None
 

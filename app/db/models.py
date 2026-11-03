@@ -24,11 +24,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 from app.db.types import UTCDateTime
+from app.domain.cards import Confidence
 from app.domain.types import (
     DEFAULT_DAILY_NEW_CARD_LIMIT,
     DEFAULT_REMINDER_TIME,
     DEFAULT_TIMEZONE,
     CardStatus,
+    ProcessedEventStatus,
     ReviewSessionStatus,
     ReviewStep,
     SourceStatus,
@@ -89,8 +91,13 @@ class Source(Base):
     __tablename__ = "sources"
     __table_args__ = (
         UniqueConstraint("id", "user_id", name="uq_sources_id_user_id"),
+        UniqueConstraint(
+            "user_id",
+            "external_message_id",
+            name="uq_sources_user_id_external_message_id",
+        ),
         CheckConstraint(
-            "status IN ('pending', 'drafted', 'accepted', 'failed')",
+            "status IN ('pending', 'drafted', 'accepted', 'discarded', 'failed')",
             name="ck_sources_status",
         ),
         Index("ix_sources_user_id_created_at", "user_id", "created_at"),
@@ -102,6 +109,7 @@ class Source(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
     )
+    external_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     content: Mapped[str] = mapped_column(Text(), nullable=False)
     status: Mapped[SourceStatus] = mapped_column(
         SAEnum(
@@ -139,6 +147,10 @@ class Card(Base):
             "status IN ('draft', 'active', 'suspended', 'deleted')",
             name="ck_cards_status",
         ),
+        CheckConstraint(
+            "confidence IS NULL OR confidence IN ('high', 'medium', 'low')",
+            name="ck_cards_confidence",
+        ),
         ForeignKeyConstraint(
             ["source_id", "user_id"],
             ["sources.id", "sources.user_id"],
@@ -162,6 +174,18 @@ class Card(Base):
         nullable=False,
         default=list,
         server_default=text("'[]'"),
+    )
+    source_quote: Mapped[str | None] = mapped_column(Text(), nullable=True)
+    confidence: Mapped[Confidence | None] = mapped_column(
+        SAEnum(
+            Confidence,
+            native_enum=False,
+            length=16,
+            values_callable=_enum_values,
+            create_constraint=False,
+            validate_strings=True,
+        ),
+        nullable=True,
     )
     status: Mapped[CardStatus] = mapped_column(
         SAEnum(
@@ -301,14 +325,48 @@ class ReviewSession(Base):
 
 class ProcessedEvent(Base):
     __tablename__ = "processed_events"
-    __table_args__ = (UniqueConstraint("event_id", name="uq_processed_events_event_id"),)
+    __table_args__ = (
+        UniqueConstraint("event_id", name="uq_processed_events_event_id"),
+        CheckConstraint(
+            "status IN ('processing', 'completed', 'failed')",
+            name="ck_processed_events_status",
+        ),
+        CheckConstraint("attempts >= 1", name="ck_processed_events_attempts"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     event_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[ProcessedEventStatus] = mapped_column(
+        SAEnum(
+            ProcessedEventStatus,
+            native_enum=False,
+            length=16,
+            values_callable=_enum_values,
+            create_constraint=False,
+            validate_strings=True,
+        ),
+        nullable=False,
+        default=ProcessedEventStatus.COMPLETED,
+        server_default=text("'completed'"),
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
+    )
+    last_error_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     processed_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,
         default=utc_now,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
         server_default=func.now(),
     )
 

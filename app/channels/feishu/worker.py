@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -8,15 +9,19 @@ from lark_oapi.core.enum import LogLevel
 from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
 from lark_oapi.ws import Client as LarkWsClient
 
+from app.ai.base import CardGenerator
+from app.ai.factory import create_card_generator
 from app.channels.feishu.client import create_feishu_client
 from app.channels.feishu.errors import FeishuEventParseError, FeishuWorkerError
 from app.channels.feishu.events import extract_event_id, parse_message_receive_event
+from app.channels.feishu.executor import AsyncWorkflowExecutor, WorkflowExecutor
 from app.channels.feishu.handler import FeishuMessageHandler
 from app.config import Settings, get_settings
 from app.db.engine import create_engine_from_url
 from app.db.migrations import get_alembic_head
 from app.db.session import Database, DatabaseUnavailableError, SchemaRevisionError
 from app.logging import configure_logging
+from app.services.study_workflow import StudyWorkflowService
 
 logger = logging.getLogger("app.channels.feishu.worker")
 
@@ -44,6 +49,8 @@ class LarkLongConnectionRuntime:
 
 RuntimeFactory = Callable[[FeishuMessageHandler, Settings], FeishuRuntime]
 WsClientFactory = Callable[..., WsClient]
+GeneratorFactory = Callable[[Settings], CardGenerator]
+ExecutorFactory = Callable[[], WorkflowExecutor]
 
 
 def dispatch_message_event(payload: object, handler: FeishuMessageHandler) -> None:
@@ -115,6 +122,8 @@ def main(
     settings: Settings | None = None,
     *,
     runtime_factory: RuntimeFactory | None = None,
+    generator_factory: GeneratorFactory | None = None,
+    executor_factory: ExecutorFactory | None = None,
 ) -> None:
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
@@ -128,6 +137,8 @@ def main(
 
     database = Database(create_engine_from_url(resolved_settings.database_url))
     runtime: FeishuRuntime | None = None
+    generator: CardGenerator | None = None
+    executor: WorkflowExecutor | None = None
     try:
         try:
             database.verify_schema(get_alembic_head())
@@ -136,11 +147,22 @@ def main(
         except SchemaRevisionError:
             raise FeishuWorkerError("数据库架构未就绪") from None
 
+        generator = (generator_factory or create_card_generator)(resolved_settings)
+        executor = (executor_factory or AsyncWorkflowExecutor)()
         sender = create_feishu_client(
             app_id=app_id,
             app_secret=app_secret.get_secret_value(),
         )
-        handler = FeishuMessageHandler(database=database, sender=sender)
+        workflow = StudyWorkflowService(
+            database=database,
+            generator=generator,
+        )
+        handler = FeishuMessageHandler(
+            database=database,
+            sender=sender,
+            workflow=workflow,
+            executor=executor,
+        )
         factory = runtime_factory or create_long_connection_runtime
         runtime = factory(handler, resolved_settings)
         logger.info("飞书 worker 启动")
@@ -149,12 +171,45 @@ def main(
         except KeyboardInterrupt:
             logger.info("飞书 worker 收到中断信号，准备关闭")
     finally:
-        try:
-            if runtime is not None:
-                runtime.close()
-        finally:
-            database.dispose()
+        _close_runtime(runtime)
+        _close_executor(executor)
+        _close_generator(generator)
+        _close_database(database)
     logger.info("飞书 worker 已关闭")
+
+
+def _close_runtime(runtime: FeishuRuntime | None) -> None:
+    if runtime is None:
+        return
+    try:
+        runtime.close()
+    except Exception as exc:
+        logger.warning("飞书长连接关闭失败 error_type=%s", type(exc).__name__)
+
+
+def _close_executor(executor: WorkflowExecutor | None) -> None:
+    if executor is None:
+        return
+    try:
+        executor.close()
+    except Exception as exc:
+        logger.warning("工作流执行器关闭失败 error_type=%s", type(exc).__name__)
+
+
+def _close_generator(generator: CardGenerator | None) -> None:
+    if generator is None:
+        return
+    try:
+        asyncio.run(generator.close())
+    except Exception as exc:
+        logger.warning("卡片生成器关闭失败 error_type=%s", type(exc).__name__)
+
+
+def _close_database(database: Database) -> None:
+    try:
+        database.dispose()
+    except Exception as exc:
+        logger.warning("数据库连接释放失败 error_type=%s", type(exc).__name__)
 
 
 def _run() -> int:

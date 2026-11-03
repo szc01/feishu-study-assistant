@@ -15,13 +15,16 @@ from app.db.base import Base
 from app.db.engine import create_engine_from_url
 from app.db.models import (
     Card,
+    ProcessedEvent,
     Reminder,
     ReviewLog,
     ReviewSession,
     Source,
     User,
 )
+from app.domain.cards import Confidence
 from app.domain.types import (
+    ProcessedEventStatus,
     ReviewRating,
     ReviewSessionStatus,
     ReviewStep,
@@ -59,7 +62,15 @@ def _add_card(session: Session, user: User, source: Source) -> Card:
 
 
 def _database_state(database_url: str) -> tuple[str | None, dict[str, int]]:
-    tables = ("users", "sources", "cards", "review_logs", "review_sessions", "reminders")
+    tables = (
+        "users",
+        "sources",
+        "cards",
+        "review_logs",
+        "review_sessions",
+        "reminders",
+        "processed_events",
+    )
     engine = create_engine_from_url(database_url)
     try:
         with engine.connect() as connection:
@@ -73,6 +84,88 @@ def _database_state(database_url: str) -> tuple[str | None, dict[str, int]]:
     finally:
         engine.dispose()
     return revision, counts
+
+
+_LEGACY_USER_ID = "00000000-0000-0000-0000-000000000001"
+_LEGACY_SOURCE_ID = "00000000-0000-0000-0000-000000000002"
+_LEGACY_CARD_ID = "00000000-0000-0000-0000-000000000003"
+_LEGACY_LOG_ID = "00000000-0000-0000-0000-000000000004"
+_LEGACY_SESSION_ID = "00000000-0000-0000-0000-000000000005"
+_LEGACY_REMINDER_ID = "00000000-0000-0000-0000-000000000006"
+_LEGACY_EVENT_ID = "00000000-0000-0000-0000-000000000007"
+
+
+def _seed_legacy_rows(engine: Engine, *, source_status: str = "accepted") -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO users (id, channel, external_id, chat_id) "
+                "VALUES (:id, 'feishu', 'migrate-me', 'oc_migrate')"
+            ),
+            {"id": _LEGACY_USER_ID},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO sources (id, user_id, content, status) "
+                "VALUES (:id, :user_id, '迁移保留内容', :status)"
+            ),
+            {
+                "id": _LEGACY_SOURCE_ID,
+                "user_id": _LEGACY_USER_ID,
+                "status": source_status,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO cards (id, user_id, source_id, front, back) "
+                "VALUES (:id, :user_id, :source_id, '迁移问题', '迁移答案')"
+            ),
+            {
+                "id": _LEGACY_CARD_ID,
+                "user_id": _LEGACY_USER_ID,
+                "source_id": _LEGACY_SOURCE_ID,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO review_logs "
+                "(id, card_id, user_id, rating, reviewed_at, due_before, due_after) "
+                "VALUES (:id, :card_id, :user_id, 3, "
+                "'2026-11-02 01:30:00.000000', "
+                "'2026-11-02 01:30:00.000000', "
+                "'2026-11-03 01:30:00.000000')"
+            ),
+            {
+                "id": _LEGACY_LOG_ID,
+                "card_id": _LEGACY_CARD_ID,
+                "user_id": _LEGACY_USER_ID,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO review_sessions (id, user_id, current_card_id) "
+                "VALUES (:id, :user_id, :card_id)"
+            ),
+            {
+                "id": _LEGACY_SESSION_ID,
+                "user_id": _LEGACY_USER_ID,
+                "card_id": _LEGACY_CARD_ID,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO reminders (id, user_id, local_date, kind) "
+                "VALUES (:id, :user_id, '2026-11-02', 'daily_review')"
+            ),
+            {"id": _LEGACY_REMINDER_ID, "user_id": _LEGACY_USER_ID},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO processed_events (id, event_id) "
+                "VALUES (:id, :event_id)"
+            ),
+            {"id": _LEGACY_EVENT_ID, "event_id": "evt-legacy"},
+        )
 
 
 def test_head_migration_creates_expected_schema(
@@ -115,6 +208,10 @@ def test_head_migration_creates_expected_schema(
         for constraint in inspector.get_unique_constraints("sources")
     }
     assert source_uniques["uq_sources_id_user_id"]["column_names"] == ["id", "user_id"]
+    assert source_uniques["uq_sources_user_id_external_message_id"]["column_names"] == [
+        "user_id",
+        "external_message_id",
+    ]
 
     card_uniques = {
         constraint["name"]: constraint
@@ -168,14 +265,18 @@ def test_head_migration_creates_expected_schema(
 
     assert version == alembic_head
     assert "ck_cards_status" in table_sql["cards"]
+    assert "ck_cards_confidence" in table_sql["cards"]
     assert "ck_review_logs_rating" in table_sql["review_logs"]
     assert "ck_review_sessions_status" in table_sql["review_sessions"]
     assert "ck_review_sessions_step" in table_sql["review_sessions"]
     assert "ck_users_daily_new_card_limit" in table_sql["users"]
     assert "ck_sources_status" in table_sql["sources"]
+    assert "ck_processed_events_status" in table_sql["processed_events"]
+    assert "ck_processed_events_attempts" in table_sql["processed_events"]
     assert "uq_reminders_user_date_kind" in table_sql["reminders"]
     assert "uq_processed_events_event_id" in table_sql["processed_events"]
     assert "uq_users_channel_external_id" in table_sql["users"]
+    assert "uq_sources_user_id_external_message_id" in table_sql["sources"]
     assert "WHERE status = 'active'" in index_sql
 
 
@@ -209,54 +310,20 @@ def test_migration_repeat_is_safe_and_preserves_data(
 def test_0002_upgrade_and_downgrade_preserve_data(
     sqlite_database: tuple[str, Path],
     alembic_config: Config,
-    alembic_head: str,
 ) -> None:
     database_url, _ = sqlite_database
     command.upgrade(alembic_config, "0001")
 
     engine = create_engine_from_url(database_url)
     try:
-        with Session(engine) as session:
-            user = User(channel="feishu", external_id="migrate-me", chat_id="oc_migrate")
-            session.add(user)
-            session.flush()
-            source = Source(
-                user_id=user.id,
-                content="迁移保留内容",
-                status=SourceStatus.ACCEPTED,
-            )
-            session.add(source)
-            session.flush()
-            card = Card(user_id=user.id, source_id=source.id, front="问题", back="答案")
-            session.add(card)
-            session.flush()
-            reviewed_at = datetime(2026, 11, 2, 1, 30, tzinfo=UTC)
-            session.add(
-                ReviewLog(
-                    card_id=card.id,
-                    user_id=user.id,
-                    rating=int(ReviewRating.GOOD),
-                    reviewed_at=reviewed_at,
-                    due_before=reviewed_at,
-                    due_after=reviewed_at,
-                )
-            )
-            session.add(ReviewSession(user_id=user.id, current_card_id=card.id))
-            session.add(
-                Reminder(
-                    user_id=user.id,
-                    local_date=date(2026, 11, 2),
-                    kind="daily_review",
-                )
-            )
-            session.commit()
+        _seed_legacy_rows(engine)
     finally:
         engine.dispose()
 
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, "0002")
 
     revision, counts = _database_state(database_url)
-    assert revision == alembic_head
+    assert revision == "0002"
     assert counts == {
         "users": 1,
         "sources": 1,
@@ -264,6 +331,7 @@ def test_0002_upgrade_and_downgrade_preserve_data(
         "review_logs": 1,
         "review_sessions": 1,
         "reminders": 1,
+        "processed_events": 1,
     }
 
     engine = create_engine_from_url(database_url)
@@ -299,6 +367,7 @@ def test_0002_upgrade_and_downgrade_preserve_data(
         "review_logs": 1,
         "review_sessions": 1,
         "reminders": 1,
+        "processed_events": 1,
     }
 
     engine = create_engine_from_url(database_url)
@@ -325,7 +394,36 @@ def test_0002_upgrade_and_downgrade_preserve_data(
     assert "uq_cards_id_user_id" not in table_sql["cards"]
     assert current_card_id is not None
 
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, "0002")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0002"
+    assert counts == {
+        "users": 1,
+        "sources": 1,
+        "cards": 1,
+        "review_logs": 1,
+        "review_sessions": 1,
+        "reminders": 1,
+        "processed_events": 1,
+    }
+
+
+def test_0003_upgrade_and_downgrade_preserve_data(
+    sqlite_database: tuple[str, Path],
+    alembic_config: Config,
+    alembic_head: str,
+) -> None:
+    database_url, _ = sqlite_database
+    command.upgrade(alembic_config, "0002")
+
+    engine = create_engine_from_url(database_url)
+    try:
+        _seed_legacy_rows(engine)
+    finally:
+        engine.dispose()
+
+    command.upgrade(alembic_config, alembic_head)
 
     revision, counts = _database_state(database_url)
     assert revision == alembic_head
@@ -336,7 +434,340 @@ def test_0002_upgrade_and_downgrade_preserve_data(
         "review_logs": 1,
         "review_sessions": 1,
         "reminders": 1,
+        "processed_events": 1,
     }
+
+    engine = create_engine_from_url(database_url)
+    try:
+        inspector = inspect(engine)
+        assert "external_message_id" in {
+            column["name"] for column in inspector.get_columns("sources")
+        }
+        assert {"source_quote", "confidence"} <= {
+            column["name"] for column in inspector.get_columns("cards")
+        }
+        assert {"status", "attempts", "updated_at", "last_error_type"} <= {
+            column["name"] for column in inspector.get_columns("processed_events")
+        }
+        with engine.connect() as connection:
+            source = connection.execute(
+                text("SELECT content, status, external_message_id FROM sources")
+            ).one()
+            card = connection.execute(
+                text("SELECT front, back, source_quote, confidence FROM cards")
+            ).one()
+            event = connection.execute(
+                text(
+                    "SELECT event_id, status, attempts, updated_at, last_error_type "
+                    "FROM processed_events"
+                )
+            ).one()
+    finally:
+        engine.dispose()
+
+    assert source == ("迁移保留内容", "accepted", None)
+    assert card == ("迁移问题", "迁移答案", None, None)
+    assert event[0] == "evt-legacy"
+    assert event[1] == "completed"
+    assert event[2] == 1
+    assert event[3] is not None
+    assert event[4] is None
+
+    command.downgrade(alembic_config, "0002")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0002"
+    assert counts == {
+        "users": 1,
+        "sources": 1,
+        "cards": 1,
+        "review_logs": 1,
+        "review_sessions": 1,
+        "reminders": 1,
+        "processed_events": 1,
+    }
+
+    engine = create_engine_from_url(database_url)
+    try:
+        inspector = inspect(engine)
+        assert "external_message_id" not in {
+            column["name"] for column in inspector.get_columns("sources")
+        }
+        assert "source_quote" not in {
+            column["name"] for column in inspector.get_columns("cards")
+        }
+        assert "status" not in {
+            column["name"] for column in inspector.get_columns("processed_events")
+        }
+        with engine.connect() as connection:
+            source = connection.execute(
+                text("SELECT content, status FROM sources")
+            ).one()
+            event = connection.execute(
+                text("SELECT event_id FROM processed_events")
+            ).scalar_one()
+    finally:
+        engine.dispose()
+
+    assert source == ("迁移保留内容", "accepted")
+    assert event == "evt-legacy"
+
+    command.upgrade(alembic_config, alembic_head)
+
+    revision, counts = _database_state(database_url)
+    assert revision == alembic_head
+    assert counts == {
+        "users": 1,
+        "sources": 1,
+        "cards": 1,
+        "review_logs": 1,
+        "review_sessions": 1,
+        "reminders": 1,
+        "processed_events": 1,
+    }
+
+
+def test_0003_downgrade_converts_discarded_source_to_failed(
+    sqlite_database: tuple[str, Path],
+    alembic_config: Config,
+    alembic_head: str,
+) -> None:
+    database_url, _ = sqlite_database
+    command.upgrade(alembic_config, "0002")
+
+    engine = create_engine_from_url(database_url)
+    try:
+        _seed_legacy_rows(engine, source_status="accepted")
+    finally:
+        engine.dispose()
+
+    command.upgrade(alembic_config, alembic_head)
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE sources SET status = 'discarded'"))
+    finally:
+        engine.dispose()
+
+    command.downgrade(alembic_config, "0002")
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.connect() as connection:
+            source = connection.execute(
+                text("SELECT content, status FROM sources")
+            ).one()
+    finally:
+        engine.dispose()
+
+    assert source == ("迁移保留内容", "failed")
+
+    command.upgrade(alembic_config, alembic_head)
+
+    engine = create_engine_from_url(database_url)
+    try:
+        with engine.connect() as connection:
+            source = connection.execute(
+                text("SELECT content, status FROM sources")
+            ).one()
+    finally:
+        engine.dispose()
+
+    assert source == ("迁移保留内容", "failed")
+
+
+def test_0003_source_message_id_unique_per_user(database_engine: Engine) -> None:
+    with Session(database_engine) as session:
+        first_user = _add_user(session, "ou_unique_first")
+        second_user = _add_user(session, "ou_unique_second")
+        session.commit()
+        first_user_id = first_user.id
+        second_user_id = second_user.id
+
+    insert_sql = text(
+        "INSERT INTO sources (id, user_id, external_message_id, content) "
+        "VALUES (:id, :user_id, :external_message_id, :content)"
+    )
+    with database_engine.begin() as connection:
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-000000000050",
+                "user_id": first_user_id,
+                "external_message_id": "om_shared",
+                "content": "第一条",
+            },
+        )
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-000000000051",
+                "user_id": first_user_id,
+                "external_message_id": None,
+                "content": "无消息 ID 一",
+            },
+        )
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-000000000052",
+                "user_id": first_user_id,
+                "external_message_id": None,
+                "content": "无消息 ID 二",
+            },
+        )
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-000000000053",
+                "user_id": second_user_id,
+                "external_message_id": "om_shared",
+                "content": "其他用户",
+            },
+        )
+
+    with pytest.raises(IntegrityError), database_engine.begin() as connection:
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-000000000054",
+                "user_id": first_user_id,
+                "external_message_id": "om_shared",
+                "content": "重复消息",
+            },
+        )
+
+    with database_engine.connect() as connection:
+        count = connection.execute(text("SELECT COUNT(*) FROM sources")).scalar_one()
+    assert count == 4
+
+
+def test_0003_card_confidence_values_are_constrained(database_engine: Engine) -> None:
+    with Session(database_engine) as session:
+        user = _add_user(session, "ou_confidence")
+        source = _add_source(session, user)
+        session.commit()
+        user_id = user.id
+        source_id = source.id
+
+    insert_sql = text(
+        "INSERT INTO cards (id, user_id, source_id, front, back, confidence) "
+        "VALUES (:id, :user_id, :source_id, :front, :back, :confidence)"
+    )
+    with database_engine.begin() as connection:
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-000000000060",
+                "user_id": user_id,
+                "source_id": source_id,
+                "front": "高置信",
+                "back": "答案",
+                "confidence": "high",
+            },
+        )
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-000000000061",
+                "user_id": user_id,
+                "source_id": source_id,
+                "front": "无置信",
+                "back": "答案",
+                "confidence": None,
+            },
+        )
+
+    with pytest.raises(IntegrityError), database_engine.begin() as connection:
+        connection.execute(
+            insert_sql,
+            {
+                "id": "00000000-0000-0000-0000-000000000062",
+                "user_id": user_id,
+                "source_id": source_id,
+                "front": "非法置信",
+                "back": "答案",
+                "confidence": "certain",
+            },
+        )
+
+    with Session(database_engine) as session:
+        high_card = session.get(Card, "00000000-0000-0000-0000-000000000060")
+        null_card = session.get(Card, "00000000-0000-0000-0000-000000000061")
+
+    assert high_card is not None
+    assert high_card.confidence is Confidence.HIGH
+    assert null_card is not None
+    assert null_card.confidence is None
+
+
+def test_processed_event_defaults_and_constraints(database_engine: Engine) -> None:
+    with database_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO processed_events (id, event_id) "
+                "VALUES (:id, :event_id)"
+            ),
+            {
+                "id": "00000000-0000-0000-0000-000000000070",
+                "event_id": "evt-default",
+            },
+        )
+
+    with Session(database_engine) as session:
+        event = session.get(ProcessedEvent, "00000000-0000-0000-0000-000000000070")
+
+    assert event is not None
+    assert event.status is ProcessedEventStatus.COMPLETED
+    assert event.attempts == 1
+    assert event.last_error_type is None
+    assert event.updated_at is not None
+
+    with pytest.raises(IntegrityError), database_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO processed_events (id, event_id, status) "
+                "VALUES (:id, :event_id, 'running')"
+            ),
+            {
+                "id": "00000000-0000-0000-0000-000000000071",
+                "event_id": "evt-invalid-status",
+            },
+        )
+
+    with pytest.raises(IntegrityError), database_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO processed_events (id, event_id, attempts) "
+                "VALUES (:id, :event_id, 0)"
+            ),
+            {
+                "id": "00000000-0000-0000-0000-000000000072",
+                "event_id": "evt-invalid-attempts",
+            },
+        )
+
+    with database_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO processed_events "
+                "(id, event_id, status, attempts, last_error_type) "
+                "VALUES (:id, :event_id, 'failed', 2, 'RuntimeError')"
+            ),
+            {
+                "id": "00000000-0000-0000-0000-000000000073",
+                "event_id": "evt-failed",
+            },
+        )
+
+    with Session(database_engine) as session:
+        failed = session.get(ProcessedEvent, "00000000-0000-0000-0000-000000000073")
+
+    assert failed is not None
+    assert failed.status is ProcessedEventStatus.FAILED
+    assert failed.attempts == 2
+    assert failed.last_error_type == "RuntimeError"
 
 
 def test_foreign_keys_are_enforced(database_engine: Engine) -> None:
@@ -617,6 +1048,7 @@ def test_source_status_values_are_constrained(database_engine: Engine) -> None:
 
     default_source_id = "00000000-0000-0000-0000-000000000031"
     accepted_source_id = "00000000-0000-0000-0000-000000000032"
+    discarded_source_id = "00000000-0000-0000-0000-000000000033"
     with database_engine.begin() as connection:
         connection.execute(
             text(
@@ -638,15 +1070,27 @@ def test_source_status_values_are_constrained(database_engine: Engine) -> None:
                 "status": "accepted",
             },
         )
+        connection.execute(
+            insert_sql,
+            {
+                "id": discarded_source_id,
+                "user_id": user_id,
+                "content": "已丢弃",
+                "status": "discarded",
+            },
+        )
 
     with Session(database_engine) as session:
         default_source = session.get(Source, default_source_id)
         accepted_source = session.get(Source, accepted_source_id)
+        discarded_source = session.get(Source, discarded_source_id)
 
     assert default_source is not None
     assert accepted_source is not None
+    assert discarded_source is not None
     assert default_source.status is SourceStatus.PENDING
     assert accepted_source.status is SourceStatus.ACCEPTED
+    assert discarded_source.status is SourceStatus.DISCARDED
 
 
 def test_review_step_values_are_constrained(database_engine: Engine) -> None:

@@ -8,6 +8,7 @@ from app.channels.feishu.commands import (
     PONG_TEXT,
     UNKNOWN_COMMAND_TEXT,
     handle_command,
+    parse_command,
 )
 
 
@@ -56,3 +57,24 @@ def test_unknown_text_does_not_echo_sensitive_input() -> None:
     assert isinstance(result, OutgoingText)
     assert secret not in result.text
     assert "token" not in result.text
+
+
+@pytest.mark.parametrize("text", ["", "   ", "学习内容", "ping", "help"])
+def test_parse_command_returns_none_for_plain_text(text: str) -> None:
+    assert parse_command(text) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("/ping", "ping"),
+        ("\\PING", "ping"),
+        ("  /Pending  ", "pending"),
+        ("/accept", "accept"),
+        ("/discard", "discard"),
+        ("/help extra", "help extra"),
+        ("/", ""),
+    ],
+)
+def test_parse_command_normalizes_commands(text: str, expected: str) -> None:
+    assert parse_command(text) == expected

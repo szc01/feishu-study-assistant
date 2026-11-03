@@ -58,6 +58,45 @@ class ReviewService:
             fsrs_state=state,
         )
 
+    def activate_source_cards(
+        self,
+        session: Session,
+        *,
+        source_id: str,
+        user_id: str,
+        now: datetime | None = None,
+    ) -> int:
+        activation_time = utc_now() if now is None else normalize_utc(now)
+        cards = session.scalars(
+            select(Card)
+            .where(
+                Card.source_id == source_id,
+                Card.user_id == user_id,
+            )
+            .order_by(Card.created_at.asc(), Card.id.asc())
+        ).all()
+        activated = 0
+        try:
+            for card in cards:
+                if card.status == CardStatus.ACTIVE:
+                    self._existing_activation(card)
+                    continue
+                if card.status != CardStatus.DRAFT:
+                    raise CardNotReviewableError("卡片当前状态不可激活")
+                if card.fsrs is not None:
+                    raise InvalidFsrsStateError("草稿卡片已存在 FSRS 状态")
+                state = self._adapter.new_card(card.id, activation_time)
+                card.status = CardStatus.ACTIVE
+                card.fsrs = self._adapter.serialize_state(state)
+                card.due_at = state.due
+                card.updated_at = activation_time
+                activated += 1
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        return activated
+
     def review_card(
         self,
         session: Session,

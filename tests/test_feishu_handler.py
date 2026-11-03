@@ -1,45 +1,122 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Iterator
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy import Engine, func, select
 
-from app.channels.base import IncomingTextMessage
+from app.channels.base import (
+    IncomingTextMessage,
+    OutgoingCard,
+    OutgoingContent,
+    OutgoingText,
+)
 from app.channels.feishu.cards import build_help_card
-from app.channels.feishu.commands import PONG_TEXT, UNKNOWN_COMMAND_TEXT
+from app.channels.feishu.commands import PONG_TEXT
 from app.channels.feishu.errors import FeishuDeliveryError
-from app.channels.feishu.handler import FeishuMessageHandler
+from app.channels.feishu.handler import MAX_EVENT_ATTEMPTS, FeishuMessageHandler
 from app.db.engine import create_engine_from_url
 from app.db.models import ProcessedEvent, User
 from app.db.session import Database
+from app.domain.types import ProcessedEventStatus
 
 
 class RecordingSender:
     def __init__(self) -> None:
         self.text_replies: list[tuple[str, str]] = []
         self.card_replies: list[tuple[str, dict[str, Any]]] = []
-        self.sent_texts: list[tuple[str, str]] = []
-        self.sent_cards: list[tuple[str, dict[str, Any]]] = []
-        self.fail_reply = False
+        self.failures_remaining = 0
 
     def reply_text(self, message_id: str, text: str) -> None:
-        if self.fail_reply:
-            raise FeishuDeliveryError("飞书消息发送失败")
+        self._maybe_fail()
         self.text_replies.append((message_id, text))
 
-    def send_text(self, chat_id: str, text: str) -> None:
-        self.sent_texts.append((chat_id, text))
-
     def reply_card(self, message_id: str, card: dict[str, Any]) -> None:
-        if self.fail_reply:
-            raise FeishuDeliveryError("飞书消息发送失败")
+        self._maybe_fail()
         self.card_replies.append((message_id, card))
 
+    def send_text(self, chat_id: str, text: str) -> None:
+        pass
+
     def send_card(self, chat_id: str, card: dict[str, Any]) -> None:
-        self.sent_cards.append((chat_id, card))
+        pass
+
+    def _maybe_fail(self) -> None:
+        if self.failures_remaining > 0:
+            self.failures_remaining -= 1
+            raise FeishuDeliveryError("飞书消息发送失败")
+
+
+class ImmediateExecutor:
+    def __init__(self) -> None:
+        self.submitted = 0
+
+    def submit(self, coro: Any) -> Future[None]:
+        self.submitted += 1
+        future: Future[None] = Future()
+        try:
+            asyncio.run(coro)
+        except Exception as exc:
+            future.set_exception(exc)
+        else:
+            future.set_result(None)
+        return future
+
+    def close(self) -> None:
+        pass
+
+
+class DeferredExecutor:
+    def __init__(self) -> None:
+        self.coroutines: list[Any] = []
+        self.submitted = 0
+
+    def submit(self, coro: Any) -> Future[None]:
+        self.submitted += 1
+        self.coroutines.append(coro)
+        return Future()
+
+    def close(self) -> None:
+        for coro in self.coroutines:
+            coro.close()
+        self.coroutines.clear()
+
+
+class FakeWorkflow:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str, str]] = []
+        self.failures: list[Exception] = []
+        self.reply: OutgoingContent = OutgoingText(text="workflow-ok")
+
+    async def handle_message(
+        self,
+        user_id: str,
+        chat_id: str,
+        message_id: str,
+        text: str,
+    ) -> OutgoingContent:
+        self.calls.append((user_id, chat_id, message_id, text))
+        if self.failures:
+            raise self.failures.pop(0)
+        return self.reply
+
+
+class InspectingSender(RecordingSender):
+    def __init__(self, database: Database) -> None:
+        super().__init__()
+        self._database = database
+        self.states: list[tuple[ProcessedEventStatus, int]] = []
+
+    def reply_text(self, message_id: str, text: str) -> None:
+        event = _event(self._database)
+        assert event is not None
+        self.states.append((event.status, event.attempts))
+        super().reply_text(message_id, text)
 
 
 @pytest.fixture
@@ -61,8 +138,28 @@ def sender() -> RecordingSender:
 
 
 @pytest.fixture
-def handler(database: Database, sender: RecordingSender) -> FeishuMessageHandler:
-    return FeishuMessageHandler(database=database, sender=sender)
+def workflow() -> FakeWorkflow:
+    return FakeWorkflow()
+
+
+@pytest.fixture
+def executor() -> ImmediateExecutor:
+    return ImmediateExecutor()
+
+
+@pytest.fixture
+def handler(
+    database: Database,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
+    executor: ImmediateExecutor,
+) -> FeishuMessageHandler:
+    return FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=executor,
+    )
 
 
 def _message(
@@ -71,7 +168,7 @@ def _message(
     message_id: str = "om_1",
     chat_id: str = "oc_1",
     open_id: str = "ou_1",
-    text: str = "/ping",
+    text: str = "学习内容",
 ) -> IncomingTextMessage:
     return IncomingTextMessage(
         event_id=event_id,
@@ -94,18 +191,30 @@ def _user_count(database: Database) -> int:
         return session.scalar(select(func.count()).select_from(User)) or 0
 
 
+def _event(database: Database, event_id: str = "evt-1") -> ProcessedEvent | None:
+    with database.session() as session:
+        return session.scalar(
+            select(ProcessedEvent).where(ProcessedEvent.event_id == event_id)
+        )
+
+
 def _event_count(database: Database) -> int:
     with database.session() as session:
         return session.scalar(select(func.count()).select_from(ProcessedEvent)) or 0
 
 
-def test_ping_replies_and_persists_user_and_event(
+def test_ping_replies_and_persists_user_and_completed_event(
     handler: FeishuMessageHandler,
     sender: RecordingSender,
+    executor: ImmediateExecutor,
     database: Database,
+    workflow: FakeWorkflow,
 ) -> None:
-    handler.handle(_message())
+    workflow.reply = OutgoingText(text=PONG_TEXT)
 
+    handler.handle(_message(text="/ping"))
+
+    assert executor.submitted == 1
     assert sender.text_replies == [("om_1", PONG_TEXT)]
     assert sender.card_replies == []
     user = _user(database)
@@ -113,13 +222,21 @@ def test_ping_replies_and_persists_user_and_event(
     assert user.channel == "feishu"
     assert user.external_id == "ou_1"
     assert user.chat_id == "oc_1"
-    assert _event_count(database) == 1
+    assert workflow.calls == [(user.id, "oc_1", "om_1", "/ping")]
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.COMPLETED
+    assert event.attempts == 1
+    assert event.last_error_type is None
 
 
 def test_help_replies_with_card(
     handler: FeishuMessageHandler,
     sender: RecordingSender,
+    workflow: FakeWorkflow,
 ) -> None:
+    workflow.reply = OutgoingCard(card=build_help_card())
+
     handler.handle(_message(text="/help"))
 
     assert sender.text_replies == []
@@ -129,19 +246,45 @@ def test_help_replies_with_card(
     assert card == build_help_card()
 
 
-def test_unknown_text_replies_without_echoing_content(
+def test_plain_content_is_forwarded_to_workflow(
     handler: FeishuMessageHandler,
     sender: RecordingSender,
+    workflow: FakeWorkflow,
+    database: Database,
 ) -> None:
-    handler.handle(_message(text="私密内容不应被回显"))
+    handler.handle(_message(text="私密学习内容"))
 
-    assert sender.text_replies == [("om_1", UNKNOWN_COMMAND_TEXT)]
-    assert "私密内容" not in sender.text_replies[0][1]
+    user = _user(database)
+    assert user is not None
+    assert workflow.calls == [(user.id, "oc_1", "om_1", "私密学习内容")]
+    assert sender.text_replies == [("om_1", "workflow-ok")]
+
+
+def test_handle_returns_before_workflow_runs(
+    database: Database,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
+) -> None:
+    executor = DeferredExecutor()
+    handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=executor,
+    )
+
+    handler.handle(_message())
+
+    assert executor.submitted == 1
+    assert workflow.calls == []
+    assert sender.text_replies == []
+    executor.close()
 
 
 def test_duplicate_event_is_not_processed_twice(
     handler: FeishuMessageHandler,
     sender: RecordingSender,
+    workflow: FakeWorkflow,
     database: Database,
 ) -> None:
     message = _message()
@@ -149,30 +292,135 @@ def test_duplicate_event_is_not_processed_twice(
     handler.handle(message)
     handler.handle(message)
 
-    assert sender.text_replies == [("om_1", PONG_TEXT)]
+    assert len(workflow.calls) == 1
+    assert sender.text_replies == [("om_1", "workflow-ok")]
     assert _user_count(database) == 1
     assert _event_count(database) == 1
 
 
-def test_reply_failure_releases_event_and_allows_retry(
+def test_completed_event_is_not_reclaimed(
     handler: FeishuMessageHandler,
     sender: RecordingSender,
+    workflow: FakeWorkflow,
+    database: Database,
+) -> None:
+    handler.handle(_message())
+    with database.session() as session:
+        event = session.scalar(select(ProcessedEvent))
+        assert event is not None
+        event.status = ProcessedEventStatus.COMPLETED
+        session.commit()
+
+    handler.handle(_message())
+
+    assert len(workflow.calls) == 1
+    assert len(sender.text_replies) == 1
+
+
+def test_first_failure_is_retried_and_completes(
+    handler: FeishuMessageHandler,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
+    database: Database,
+) -> None:
+    workflow.failures = [RuntimeError("SECRET-FAILURE-DETAIL")]
+
+    handler.handle(_message())
+
+    assert len(workflow.calls) == 2
+    assert sender.text_replies == [("om_1", "workflow-ok")]
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.COMPLETED
+    assert event.attempts == 2
+    assert event.last_error_type is None
+    assert _user_count(database) == 1
+
+
+def test_two_failures_leave_failed_event_without_infinite_retry(
+    handler: FeishuMessageHandler,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
+    database: Database,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    workflow.failures = [
+        RuntimeError("SECRET-FAILURE-DETAIL"),
+        ValueError("SECOND-SECRET-DETAIL"),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="app.channels.feishu.handler"):
+        handler.handle(_message())
+
+    assert len(workflow.calls) == MAX_EVENT_ATTEMPTS
+    assert sender.text_replies == []
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.FAILED
+    assert event.attempts == 2
+    assert event.last_error_type == "ValueError"
+    assert "SECRET-FAILURE-DETAIL" not in caplog.text
+    assert "SECOND-SECRET-DETAIL" not in caplog.text
+
+
+def test_failed_event_is_reclaimed_on_next_delivery(
+    handler: FeishuMessageHandler,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
     database: Database,
 ) -> None:
     message = _message()
-    sender.fail_reply = True
+    workflow.failures = [RuntimeError("first"), RuntimeError("second")]
 
-    with pytest.raises(FeishuDeliveryError):
-        handler.handle(message)
+    handler.handle(message)
+    assert _event(database).status is ProcessedEventStatus.FAILED  # type: ignore[union-attr]
 
-    assert _event_count(database) == 0
-    assert _user_count(database) == 1
-
-    sender.fail_reply = False
     handler.handle(message)
 
-    assert sender.text_replies == [("om_1", PONG_TEXT)]
-    assert _event_count(database) == 1
+    assert len(workflow.calls) == 3
+    assert sender.text_replies == [("om_1", "workflow-ok")]
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.COMPLETED
+    assert event.attempts == 3
+    assert event.last_error_type is None
+
+
+def test_reply_failure_is_retried_without_duplicate_user(
+    handler: FeishuMessageHandler,
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
+    database: Database,
+) -> None:
+    message = _message()
+    sender.failures_remaining = 1
+
+    handler.handle(message)
+
+    assert len(workflow.calls) == 2
+    assert sender.text_replies == [("om_1", "workflow-ok")]
+    assert _user_count(database) == 1
+    event = _event(database)
+    assert event is not None
+    assert event.status is ProcessedEventStatus.COMPLETED
+    assert event.attempts == 2
+
+
+def test_event_is_processing_while_reply_is_sent(
+    database: Database,
+    workflow: FakeWorkflow,
+) -> None:
+    sender = InspectingSender(database)
+    handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=ImmediateExecutor(),
+    )
+
+    handler.handle(_message())
+
+    assert sender.states == [(ProcessedEventStatus.PROCESSING, 1)]
 
 
 def test_same_user_new_chat_updates_chat_id(
@@ -202,35 +450,15 @@ def test_different_users_are_stored_separately(
     assert len(sender.text_replies) == 2
 
 
-def test_processed_event_is_kept_after_success(
-    database: Database,
+def test_same_message_with_different_event_id_reaches_workflow_twice(
     handler: FeishuMessageHandler,
-) -> None:
-    handler.handle(_message())
-
-    with database.session() as session:
-        event = session.scalar(select(ProcessedEvent).where(ProcessedEvent.event_id == "evt-1"))
-        assert event is not None
-        assert event.processed_at is not None
-
-
-class InspectingSender(RecordingSender):
-    def __init__(self, database: Database) -> None:
-        super().__init__()
-        self._database = database
-        self.event_counts: list[int] = []
-
-    def reply_text(self, message_id: str, text: str) -> None:
-        self.event_counts.append(_event_count(self._database))
-        super().reply_text(message_id, text)
-
-
-def test_event_is_claimed_before_reply(
+    sender: RecordingSender,
+    workflow: FakeWorkflow,
     database: Database,
 ) -> None:
-    sender = InspectingSender(database)
-    handler = FeishuMessageHandler(database=database, sender=sender)
+    handler.handle(_message(event_id="evt-1"))
+    handler.handle(_message(event_id="evt-2"))
 
-    handler.handle(_message())
-
-    assert sender.event_counts == [1]
+    assert len(workflow.calls) == 2
+    assert _event_count(database) == 2
+    assert _user_count(database) == 1

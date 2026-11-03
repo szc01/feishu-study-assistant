@@ -210,6 +210,159 @@ def test_activate_rejects_draft_with_existing_fsrs_state(
     assert card.status is CardStatus.DRAFT
 
 
+def _create_source_cards(
+    session: Session,
+    user: User,
+    statuses: list[CardStatus],
+) -> tuple[Source, list[Card]]:
+    source = Source(user_id=user.id, content="批量激活测试材料")
+    session.add(source)
+    session.commit()
+    cards: list[Card] = []
+    for index, status in enumerate(statuses):
+        card = Card(
+            user_id=user.id,
+            source_id=source.id,
+            front=f"问题 {index}",
+            back="答案",
+            status=status,
+        )
+        session.add(card)
+        session.commit()
+        cards.append(card)
+    return source, cards
+
+
+def test_activate_source_cards_activates_all_drafts(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    source, cards = _create_source_cards(
+        session,
+        user,
+        [CardStatus.DRAFT, CardStatus.DRAFT],
+    )
+
+    activated = service.activate_source_cards(
+        session,
+        source_id=source.id,
+        user_id=user.id,
+        now=_NOW,
+    )
+
+    assert activated == 2
+    assert all(card.status is CardStatus.ACTIVE for card in cards)
+    assert all(card.fsrs is not None for card in cards)
+    assert all(card.due_at == _NOW for card in cards)
+
+
+def test_activate_source_cards_only_activates_remaining_drafts(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    source, cards = _create_source_cards(
+        session,
+        user,
+        [CardStatus.ACTIVE, CardStatus.DRAFT],
+    )
+    first_due_at = _NOW - timedelta(days=1)
+    state = FsrsAdapter().new_card(cards[0].id, first_due_at)
+    cards[0].fsrs = FsrsAdapter().serialize_state(state)
+    cards[0].due_at = first_due_at
+    session.commit()
+
+    activated = service.activate_source_cards(
+        session,
+        source_id=source.id,
+        user_id=user.id,
+        now=_NOW,
+    )
+
+    assert activated == 1
+    assert cards[0].due_at == first_due_at
+    assert cards[1].status is CardStatus.ACTIVE
+    assert cards[1].due_at == _NOW
+
+
+def test_activate_source_cards_is_scoped_to_user(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    owner = _create_user(session, "ou_batch_owner")
+    other = _create_user(session, "ou_batch_other")
+    source, cards = _create_source_cards(
+        session,
+        owner,
+        [CardStatus.DRAFT],
+    )
+
+    activated = service.activate_source_cards(
+        session,
+        source_id=source.id,
+        user_id=other.id,
+        now=_NOW,
+    )
+
+    assert activated == 0
+    assert cards[0].status is CardStatus.DRAFT
+    assert cards[0].fsrs is None
+
+
+def test_activate_source_cards_rolls_back_on_invalid_card(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    source, cards = _create_source_cards(
+        session,
+        user,
+        [CardStatus.DRAFT, CardStatus.DELETED],
+    )
+
+    with pytest.raises(CardNotReviewableError):
+        service.activate_source_cards(
+            session,
+            source_id=source.id,
+            user_id=user.id,
+            now=_NOW,
+        )
+
+    session.expire_all()
+    assert cards[0].status is CardStatus.DRAFT
+    assert cards[0].fsrs is None
+    assert cards[0].due_at is None
+    assert cards[1].status is CardStatus.DELETED
+
+
+def test_activate_source_cards_rolls_back_on_corrupt_draft_fsrs(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    source, cards = _create_source_cards(
+        session,
+        user,
+        [CardStatus.DRAFT, CardStatus.DRAFT],
+    )
+    cards[1].fsrs = {"unexpected": "state"}
+    session.commit()
+
+    with pytest.raises(InvalidFsrsStateError):
+        service.activate_source_cards(
+            session,
+            source_id=source.id,
+            user_id=user.id,
+            now=_NOW,
+        )
+
+    session.expire_all()
+    assert cards[0].status is CardStatus.DRAFT
+    assert cards[0].fsrs is None
+    assert cards[1].fsrs == {"unexpected": "state"}
+
+
 def test_review_active_card_writes_review_log(
     session: Session,
     service: ReviewService,

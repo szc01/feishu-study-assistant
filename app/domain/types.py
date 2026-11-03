@@ -21,6 +21,13 @@ class SourceStatus(StrEnum):
     PENDING = "pending"
     DRAFTED = "drafted"
     ACCEPTED = "accepted"
+    DISCARDED = "discarded"
+    FAILED = "failed"
+
+
+class ProcessedEventStatus(StrEnum):
+    PROCESSING = "processing"
+    COMPLETED = "completed"
     FAILED = "failed"
 
 
