@@ -1,6 +1,6 @@
 # 飞书学习助手
 
-当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期、PR4 飞书机器人基础能力、PR5A 内容工作流与 PR5B 复习会话和每日提醒：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、学习内容转卡片草稿、`/pending` / `/accept` / `/discard`、`/review` / `/answer` / `/rate` / `/stop` / `/retry`、复习会话状态机、每日飞书提醒、事件租约与两次尝试。AI 调用在独立线程执行，不阻塞飞书长连接回调。每日提醒由 APScheduler 在 worker 进程内调度，仅运行在飞书 worker，不随 FastAPI 启动。群聊 @机器人、交互卡片按钮、管理页面与完整 outbox 尚未实现。
+当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期、PR4 飞书机器人基础能力、PR5A 内容工作流、PR5B 复习会话和每日提醒，以及 PR6 生产部署与运维：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、学习内容转卡片草稿、`/pending` / `/accept` / `/discard`、`/review` / `/answer` / `/rate` / `/stop` / `/retry`、复习会话状态机、每日飞书提醒、事件租约与两次尝试。AI 调用在独立线程执行，不阻塞飞书长连接回调。每日提醒由 APScheduler 在 worker 进程内调度，仅运行在飞书 worker，不随 FastAPI 启动。PR6 增加 Docker Compose、systemd 单元、生产预检、SQLite 在线备份与运维文档。群聊 @机器人、交互卡片按钮、管理页面与完整 outbox 尚未实现。
 
 ## 环境要求
 
@@ -76,7 +76,7 @@ alembic history
 
 SQLite 连接启用 WAL、`foreign_keys` 和 5000ms `busy_timeout`，并使用 `check_same_thread=False`，以支持 FastAPI 线程池与后续后台调度并存。数据库时间统一以 UTC 写入，展示时区转换由应用层负责（默认 `Asia/Shanghai`）。
 
-数据库文件必须位于持久化目录。生产环境应每日将数据库备份到部署目录之外；建议使用 SQLite 在线备份或在停止进程后复制整个 `data/` 目录（同目录下可能包含 `-wal` 和 `-shm` 文件）。
+数据库文件必须位于持久化目录。生产环境应每日将数据库备份到部署目录之外；使用 `python -m scripts.backup_sqlite` 的 SQLite 在线备份 API，不要直接复制正在写入的 `study.db`。备份、恢复与保留策略见[部署与运维](#部署与运维pr6)和 [`deploy/README.md`](deploy/README.md)。
 
 ## AI 卡片生成
 
@@ -388,24 +388,140 @@ curl http://127.0.0.1:8000/healthz
 
 必须只启动一个 Uvicorn worker。飞书长连接运行在独立的 worker 进程中，且同一应用只能运行一个 worker；多进程会导致重复消费事件和重复回复。后续定时任务同样要求常驻单进程，本项目不支持部署到无状态按需运行的 Serverless 平台。
 
+## 部署与运维（PR6）
+
+生产部署只支持单机 SQLite，并强制：一个 FastAPI 进程（`--workers 1`）、一个飞书 worker 进程、一个 `ReminderScheduler`（只在 worker 内运行）。**Docker Compose 与 systemd 二选一**，不能同时运行两套 api/worker，也不要把 worker 扩容；重复进程会重复消费飞书事件、重复回复和重复发送提醒。
+
+完整操作手册见 [`deploy/README.md`](deploy/README.md)，真实飞书联调见 [`deploy/feishu-smoke-test.md`](deploy/feishu-smoke-test.md)。
+
+### Docker Compose 首次部署
+
+```bash
+cp deploy/production.env.example .env
+chmod 600 .env
+# 编辑 .env，填写 LLM 与飞书凭据
+export APP_IMAGE=weixin-study-assistant:2026.11.03
+docker compose build --pull
+docker compose run --rm migrate
+docker compose run --rm --no-deps api python -m scripts.preflight
+docker compose up -d api worker
+docker compose ps
+curl --fail http://127.0.0.1:8000/healthz
+```
+
+- `.env` 只保存在主机，不提交、不写入镜像；所有 Compose 服务共用该 env_file。
+- `migrate` 是一次性服务，执行 `alembic upgrade head`，与 api/worker 共用命名卷 `study-data`；迁移失败时不要启动业务进程。
+- api/worker 都等待 migrate 成功；worker 不暴露端口，`stop_grace_period` 为 90 秒。
+- 镜像必须使用显式版本标签（示例 `2026.11.03`），禁止 `latest` 策略。
+- 容器健康检查使用 Python `urllib`，不依赖 curl 或 wget；`/healthz` 成功返回 `{"status":"ok"}`，数据库未就绪返回 503。
+
+查看日志：
+
+```bash
+docker compose logs -f --tail=100 api worker
+```
+
+### 生产预检
+
+```bash
+# Docker Compose
+docker compose run --rm --no-deps api python -m scripts.preflight
+
+# systemd 或本地虚拟环境
+python -m scripts.preflight
+```
+
+逐项输出 `OK`/`FAIL`：`APP_ENV=production`、非空 `DATABASE_URL`、`CARD_GENERATOR_PROVIDER=llm`、`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`、`FEISHU_ENABLED=true`、`FEISHU_APP_ID` / `FEISHU_APP_SECRET`、数据库目录可写、数据库连接和 Alembic head。任意失败退出 1；输出不包含密钥内容。预检不访问飞书或真实模型。
+
+### 停止、重启与升级
+
+```bash
+docker compose stop api worker
+docker compose restart api worker
+docker compose down          # 默认保留命名卷
+
+# 升级：先备份，再用新标签构建、迁移并重启
+export APP_IMAGE=weixin-study-assistant:2026.11.04
+docker compose build --pull
+docker compose run --rm migrate
+docker compose up -d --no-deps --force-recreate api worker
+```
+
+升级前必须备份。回滚时先停止服务、恢复升级前备份，再部署与备份 revision 匹配的旧镜像；不要在生产库上执行任意 `alembic downgrade`。恢复后执行 `alembic current`，再做 `/ping`、`/review`、`/stop` 冒烟测试。
+
+### SQLite 备份与恢复
+
+```bash
+mkdir -p backups
+docker compose run --rm --no-deps \
+  -v "$PWD/backups:/backups" \
+  api python -m scripts.backup_sqlite \
+  --source /app/data/study.db \
+  --backup-dir /backups \
+  --retention-days 14
+```
+
+脚本使用 SQLite 在线备份 API，先写临时文件，校验 `PRAGMA integrity_check` 和关键表后原子重命名；默认保留 14 天，只删除匹配 `study-assistant-<UTC 时间戳>.db` 的旧备份，不删除未知文件。Compose 命名卷通常为 `weixin-study-assistant_study-data`：
+
+```bash
+docker volume ls | grep study-data
+docker volume inspect weixin-study-assistant_study-data
+```
+
+不要用宿主机 `./data` 覆盖容器 `/app/data`，也不要把生产卷和开发目录混用。完整恢复流程（停止 api/worker、校验备份、替换数据库、删除旧 WAL/SHM、`alembic current`、启动并冒烟）见 `deploy/README.md`。
+
+### systemd 替代方案
+
+`deploy/systemd/` 提供 api、worker、backup service 和每日 backup timer，使用 `/etc/weixin-study-assistant.env` 与 `/opt/weixin-study-assistant` 下的虚拟环境：
+
+```bash
+sudo cp deploy/systemd/study-assistant-*.service \
+  deploy/systemd/study-assistant-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now study-assistant-api.service study-assistant-worker.service
+sudo systemctl enable --now study-assistant-backup.timer
+systemctl list-timers study-assistant-backup.timer
+sudo systemctl start study-assistant-backup.service
+```
+
+worker 的 `TimeoutStopSec=90s`。安装、环境文件、预检、备份验证和卸载步骤见 `deploy/README.md`。Docker 与 systemd 只能选一种。
+
+### 飞书应用与真实联调
+
+飞书控制台需要：启用机器人、使用长连接订阅 `im.message.receive_v1`、开通并审核接收/发送消息权限、发布版本、安装到租户，并由测试用户发起私聊。随后按 `/ping` → `/help` → 发送学习内容 → `/pending` → `/accept` → `/review` → `/answer` → `/3` → `/stop` → `/retry` 验证；将测试用户提醒时间调到当前本地时间之前几分钟并保留到期卡片，等待至多 60 秒验证每日提醒只发送一次。控制台手工确认项、命令预期结果和提醒测试命令见 [`deploy/feishu-smoke-test.md`](deploy/feishu-smoke-test.md)。
+
+### 故障排查与日志轮转
+
+常见问题包括 `FEISHU_ENABLED=false`、飞书凭据缺失、数据库未迁移、LLM URL 非法、重复 worker、当日提醒已发送、长连接收不到事件和 SQLite locked；对应处理见 `deploy/README.md` 的故障排查表。
+
+Compose 已配置 `json-file` 日志驱动（`max-size=10m`、`max-file=5`）；systemd 使用 journald，建议设置 `SystemMaxUse` 和 `SystemMaxFileSize`；如重定向到文件，使用 `logrotate` 按天轮转。日志不要写入数据库目录或备份目录。
+
+### 隐私与安全
+
+- 仓库 `.env` 权限 `600`；systemd 环境文件使用 `640 root:study-assistant`。
+- 永不提交 `.env`、`data/`、`*.db`、`*.db-wal`、`*.db-shm`、真实 App Secret 或模型密钥。
+- 数据库和备份包含学习内容与 open_id，备份目录建议 `700`、文件 `600`；Docker 命名卷只允许运维账号访问；异地备份先加密。
+- 日志只保留事件 ID、状态和异常类型，不记录消息正文、凭据或完整外部响应。
+
 ## 测试与代码质量
 
 ```bash
 pytest
 pytest --cov=app --cov-report=term-missing
 ruff check .
-mypy app
+mypy app scripts
 ```
 
-测试全部使用 `pytest` 临时目录中的 SQLite 数据库，不读取或修改 `data/study.db`，也不访问真实飞书、模型或用户数据；LLM 适配器测试使用 `httpx.MockTransport` 和注入的 sleep，不会发出真实网络请求。飞书测试使用普通 dict 或离线构造的 SDK 事件对象，client、runtime、generator 和 executor 均通过 fake 注入，不启动真实长连接，也不访问飞书 API；执行器测试等待真实线程任务完成，但只执行短协程，不等待真实 AI。迁移测试覆盖 `0003`、`0005` 与 `0006` 的升级、降级、再次升级、数据保留、唯一约束、CHECK 约束以及 `review_logs.session_id` 外键与索引。提醒调度器测试使用 fake scheduler，不启动后台线程。临时数据库文件在测试结束后清理。
+测试全部使用 `pytest` 临时目录中的 SQLite 数据库，不读取或修改 `data/study.db`，也不访问真实飞书、模型或用户数据；LLM 适配器测试使用 `httpx.MockTransport` 和注入的 sleep，不会发出真实网络请求。飞书测试使用普通 dict 或离线构造的 SDK 事件对象，client、runtime、generator 和 executor 均通过 fake 注入，不启动真实长连接，也不访问飞书 API；执行器测试等待真实线程任务完成，但只执行短协程，不等待真实 AI。迁移测试覆盖 `0003`、`0005` 与 `0006` 的升级、降级、再次升级、数据保留、唯一约束、CHECK 约束以及 `review_logs.session_id` 外键与索引。提醒调度器测试使用 fake scheduler，不启动后台线程。PR6 测试覆盖生产预检、SQLite 在线备份与保留策略、Dockerfile/Compose 静态约束、systemd 单元、部署文档必备章节以及 Git 忽略规则；备份测试只使用临时目录和临时数据库，不触碰 `data/study.db`。临时数据库文件在测试结束后清理。
 
 ## 构建
 
 ```bash
 python -m build
+docker build -t weixin-study-assistant:2026.11.03 .
 ```
 
-构建产物位于 `dist/`。`alembic/` 迁移文件属于部署所需内容，发布时应与源码或部署包一并提供。
+Python 构建产物位于 `dist/`。`alembic/`、`scripts/` 和 `README.md` 属于运行与部署所需内容，发布时应与源码或部署包一并提供。Docker 镜像必须使用显式版本标签（如上例），不要使用 `latest`；生产 Compose 通过 `APP_IMAGE` 指定同一个显式标签，构建与运行保持一致。
 
 ## 目录结构
 
@@ -424,8 +540,12 @@ app/
   factory.py         FastAPI 应用工厂
   main.py            Uvicorn 入口
 alembic/             Alembic 配置与迁移
+deploy/              生产环境模板、systemd 单元、部署与联调文档
 docs/                SDK 核对与设计记录
+scripts/             preflight 与 SQLite 在线备份脚本
 tests/               测试
+Dockerfile           运行时镜像（Python 3.12 slim、非 root）
+docker-compose.yml   migrate / api / worker 编排
 ```
 
 ## 数据模型
@@ -444,4 +564,4 @@ tests/               测试
 
 ## 后续阶段
 
-PR5A 已提供飞书私聊学习内容转卡片草稿、`/pending`、`/accept`、`/discard`、事件租约、两次尝试与独立工作流执行器，但尚未实现 `/review`、复习会话状态机、每日提醒和群聊 @机器人。PR5B 将实现复习问答、会话状态机与提醒调度；群聊 @机器人、交互卡片按钮、事件 outbox/人工重放、管理页面和部署脚本在后续阶段实现。
+PR1–PR6 已完成基础设施、AI 卡片生成、FSRS 复习排期、飞书机器人、内容工作流、复习会话与每日提醒，以及 Docker Compose/systemd 部署、生产预检、SQLite 备份与运维文档。后续阶段计划实现群聊 @机器人、交互卡片按钮、事件 outbox/人工重放、管理页面和更完善的可观测性；当前仍只支持单机 SQLite 与单 worker 部署。

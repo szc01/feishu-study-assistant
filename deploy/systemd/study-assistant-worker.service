@@ -1,0 +1,26 @@
+[Unit]
+Description=Weixin Study Assistant Feishu worker
+Documentation=file:///opt/weixin-study-assistant/deploy/README.md
+Wants=network-online.target
+After=network-online.target study-assistant-api.service
+
+[Service]
+Type=simple
+User=study-assistant
+Group=study-assistant
+WorkingDirectory=/opt/weixin-study-assistant
+EnvironmentFile=/etc/weixin-study-assistant.env
+ExecStart=/opt/weixin-study-assistant/.venv/bin/python -m app.channels.feishu.worker
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=90s
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/weixin-study-assistant/data
+
+[Install]
+WantedBy=multi-user.target

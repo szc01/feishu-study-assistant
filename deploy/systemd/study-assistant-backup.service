@@ -1,0 +1,21 @@
+[Unit]
+Description=Weixin Study Assistant SQLite backup
+Documentation=file:///opt/weixin-study-assistant/deploy/README.md
+After=study-assistant-api.service study-assistant-worker.service
+
+[Service]
+Type=oneshot
+User=study-assistant
+Group=study-assistant
+WorkingDirectory=/opt/weixin-study-assistant
+EnvironmentFile=/etc/weixin-study-assistant.env
+ExecStart=/opt/weixin-study-assistant/.venv/bin/python -m scripts.backup_sqlite --source /opt/weixin-study-assistant/data/study.db --backup-dir /opt/weixin-study-assistant/backups --retention-days 14
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/weixin-study-assistant/data /opt/weixin-study-assistant/backups

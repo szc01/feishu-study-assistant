@@ -1,0 +1,25 @@
+[Unit]
+Description=Weixin Study Assistant API
+Documentation=file:///opt/weixin-study-assistant/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=study-assistant
+Group=study-assistant
+WorkingDirectory=/opt/weixin-study-assistant
+EnvironmentFile=/etc/weixin-study-assistant.env
+ExecStart=/opt/weixin-study-assistant/.venv/bin/uvicorn app.main:app --workers 1 --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/weixin-study-assistant/data
+
+[Install]
+WantedBy=multi-user.target
