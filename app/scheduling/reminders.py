@@ -152,17 +152,28 @@ class ReminderScheduler:
     def start(self) -> None:
         if self._started or self._shutdown:
             return
-        self._scheduler.add_job(
-            self._run_once,
-            trigger="interval",
-            seconds=self._interval_seconds,
-            id=_JOB_ID,
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=self._misfire_grace_time,
-            replace_existing=True,
-        )
-        self._scheduler.start()
+        try:
+            self._scheduler.add_job(
+                self._run_once,
+                trigger="interval",
+                seconds=self._interval_seconds,
+                id=_JOB_ID,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=self._misfire_grace_time,
+                replace_existing=True,
+            )
+            self._scheduler.start()
+        except Exception:
+            self._shutdown = True
+            try:
+                self._scheduler.shutdown(wait=True)
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "提醒调度器启动失败后的清理失败 error_type=%s",
+                    type(cleanup_exc).__name__,
+                )
+            raise
         self._started = True
 
     def stop(self) -> None:
@@ -171,7 +182,7 @@ class ReminderScheduler:
         self._shutdown = True
         if not self._started:
             return
-        self._scheduler.shutdown(wait=False)
+        self._scheduler.shutdown(wait=True)
         self._started = False
 
     def shutdown(self) -> None:

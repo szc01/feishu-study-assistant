@@ -90,7 +90,7 @@ class ReviewSessionService:
                 kind=ReviewPromptKind.QUESTION,
                 card_id=card.id,
                 front=card.front,
-                reviewed_count=self._reviewed_count(session, user_id, review_session),
+                reviewed_count=self._reviewed_count(session, review_session),
                 remaining_due_count=self._due_count(session, user_id, moment),
             )
 
@@ -154,6 +154,7 @@ class ReviewSessionService:
                     rating=rating_value,
                     reviewed_at=moment,
                     commit=False,
+                    review_session_id=active.id,
                 )
                 next_card = self._next_due_card(
                     session,
@@ -176,7 +177,7 @@ class ReviewSessionService:
 
             if next_card is None:
                 return ReviewSummary(
-                    reviewed_count=self._reviewed_count(session, user_id, active),
+                    reviewed_count=self._reviewed_count(session, active),
                     remaining_due_count=self._due_count(session, user_id, moment),
                 )
 
@@ -199,7 +200,7 @@ class ReviewSessionService:
                     remaining_due_count=self._due_count(session, user_id, moment),
                 )
 
-            reviewed_count = self._reviewed_count(session, user_id, active)
+            reviewed_count = self._reviewed_count(session, active)
             self._abandon(active, moment)
             self._commit(session)
             return ReviewSummary(
@@ -266,16 +267,12 @@ class ReviewSessionService:
     @staticmethod
     def _reviewed_count(
         session: Session,
-        user_id: str,
         review_session: ReviewSession,
     ) -> int:
         count = session.scalar(
             select(func.count())
             .select_from(ReviewLog)
-            .where(
-                ReviewLog.user_id == user_id,
-                ReviewLog.reviewed_at >= review_session.created_at,
-            )
+            .where(ReviewLog.session_id == review_session.id)
         )
         return int(count or 0)
 
@@ -309,7 +306,7 @@ class ReviewSessionService:
             card_id=card.id,
             front=card.front,
             back=card.back if answer_stage else None,
-            reviewed_count=self._reviewed_count(session, user_id, review_session),
+            reviewed_count=self._reviewed_count(session, review_session),
             remaining_due_count=self._due_count(session, user_id, moment),
         )
 

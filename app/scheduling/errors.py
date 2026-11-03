@@ -19,3 +19,7 @@ class CardNotReviewableError(FsrsSchedulingError):
 
 class CardNotDueError(FsrsSchedulingError):
     pass
+
+
+class InvalidReviewSessionError(FsrsSchedulingError):
+    pass

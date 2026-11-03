@@ -67,16 +67,22 @@ class FakeScheduler:
     jobs: list[dict[str, Any]] = field(default_factory=list)
     starts: int = 0
     shutdowns: list[bool] = field(default_factory=list)
+    start_error: Exception | None = None
+    shutdown_error: Exception | None = None
 
     def add_job(self, func: Callable[[], None], **kwargs: Any) -> object:
         self.jobs.append({"func": func, **kwargs})
         return object()
 
     def start(self) -> None:
+        if self.start_error is not None:
+            raise self.start_error
         self.starts += 1
 
     def shutdown(self, wait: bool = True) -> None:
         self.shutdowns.append(wait)
+        if self.shutdown_error is not None:
+            raise self.shutdown_error
 
 
 class FakeReminderService:
@@ -738,7 +744,45 @@ def test_scheduler_stop_shuts_down_once() -> None:
     scheduler.stop()
     scheduler.shutdown()
 
-    assert fake_scheduler.shutdowns == [False]
+    assert fake_scheduler.shutdowns == [True]
+
+
+def test_scheduler_start_failure_shuts_down_with_wait() -> None:
+    fake_scheduler = FakeScheduler(start_error=RuntimeError("RAW-START-DETAIL"))
+    scheduler = ReminderScheduler(FakeReminderService(), scheduler=fake_scheduler)
+
+    with pytest.raises(RuntimeError, match="RAW-START-DETAIL"):
+        scheduler.start()
+
+    assert fake_scheduler.starts == 0
+    assert fake_scheduler.shutdowns == [True]
+
+    scheduler.start()
+    scheduler.stop()
+
+    assert fake_scheduler.starts == 0
+    assert fake_scheduler.shutdowns == [True]
+
+
+def test_scheduler_start_failure_logs_cleanup_error_type_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_scheduler = FakeScheduler(
+        start_error=RuntimeError("RAW-START-DETAIL"),
+        shutdown_error=RuntimeError("RAW-CLEANUP-DETAIL"),
+    )
+    scheduler = ReminderScheduler(FakeReminderService(), scheduler=fake_scheduler)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="app.scheduling.reminders"),
+        pytest.raises(RuntimeError, match="RAW-START-DETAIL"),
+    ):
+        scheduler.start()
+
+    assert fake_scheduler.shutdowns == [True]
+    assert "RuntimeError" in caplog.text
+    assert "RAW-START-DETAIL" not in caplog.text
+    assert "RAW-CLEANUP-DETAIL" not in caplog.text
 
 
 def test_scheduler_runs_service_with_utc_time() -> None:

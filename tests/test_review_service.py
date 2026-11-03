@@ -10,14 +10,21 @@ from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
 from app.db.engine import create_engine_from_url
-from app.db.models import Card, ReviewLog, Source, User
-from app.domain.types import CardStatus, ReviewRating, SourceStatus
+from app.db.models import Card, ReviewLog, ReviewSession, Source, User
+from app.domain.types import (
+    CardStatus,
+    ReviewRating,
+    ReviewSessionStatus,
+    ReviewStep,
+    SourceStatus,
+)
 from app.scheduling.errors import (
     CardNotDueError,
     CardNotFoundError,
     CardNotReviewableError,
     FsrsSchedulingError,
     InvalidFsrsStateError,
+    InvalidReviewSessionError,
 )
 from app.scheduling.fsrs_adapter import FsrsAdapter
 from app.scheduling.schemas import ActivationResult
@@ -111,6 +118,25 @@ def _make_active_card(
 
 def _review_logs(session: Session) -> list[ReviewLog]:
     return list(session.scalars(select(ReviewLog).order_by(ReviewLog.reviewed_at)))
+
+
+def _create_review_session(
+    session: Session,
+    user: User,
+    *,
+    card: Card | None = None,
+    status: ReviewSessionStatus = ReviewSessionStatus.ACTIVE,
+) -> ReviewSession:
+    review_session = ReviewSession(
+        user_id=user.id,
+        current_card_id=card.id if card is not None else None,
+        step=ReviewStep.AWAITING_RATING,
+        version=1,
+        status=status,
+    )
+    session.add(review_session)
+    session.commit()
+    return review_session
 
 
 def test_activate_draft_card_sets_active(session: Session, service: ReviewService) -> None:
@@ -648,6 +674,123 @@ def test_review_is_scoped_to_user(session: Session, service: ReviewService) -> N
         )
 
     assert _review_logs(session) == []
+
+
+def test_review_writes_session_id_when_provided(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    review_session = _create_review_session(session, user, card=card)
+
+    service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=ReviewRating.GOOD,
+        reviewed_at=_NOW,
+        review_session_id=review_session.id,
+    )
+
+    log = _review_logs(session)[0]
+    assert log.session_id == review_session.id
+
+
+def test_review_without_session_id_writes_null(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+
+    service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=ReviewRating.GOOD,
+        reviewed_at=_NOW,
+    )
+
+    log = _review_logs(session)[0]
+    assert log.session_id is None
+
+
+def test_review_rejects_session_of_other_user(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    owner = _create_user(session, "ou_session_owner")
+    other = _create_user(session, "ou_session_other")
+    card = _create_card(session, owner)
+    _activate(session, service, card, owner)
+    foreign_session = _create_review_session(session, other)
+    stored_payload = dict(card.fsrs or {})
+
+    with pytest.raises(InvalidReviewSessionError, match="复习会话无效"):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=owner.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW,
+            review_session_id=foreign_session.id,
+        )
+
+    assert _review_logs(session) == []
+    assert card.fsrs == stored_payload
+    assert card.due_at == _NOW
+
+
+def test_review_rejects_missing_session(
+    session: Session,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+
+    with pytest.raises(InvalidReviewSessionError, match="复习会话无效"):
+        service.review_card(
+            session,
+            card_id=card.id,
+            user_id=user.id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=_NOW,
+            review_session_id=str(uuid4()),
+        )
+
+    assert _review_logs(session) == []
+
+
+def test_review_commit_false_rolls_back_session_linked_log(
+    session: Session,
+    database_engine: Engine,
+    service: ReviewService,
+) -> None:
+    user = _create_user(session)
+    card = _create_card(session, user)
+    _activate(session, service, card, user)
+    review_session = _create_review_session(session, user, card=card)
+
+    service.review_card(
+        session,
+        card_id=card.id,
+        user_id=user.id,
+        rating=ReviewRating.GOOD,
+        reviewed_at=_NOW,
+        commit=False,
+        review_session_id=review_session.id,
+    )
+    session.rollback()
+
+    with Session(database_engine) as fresh_session:
+        assert fresh_session.scalar(select(func.count()).select_from(ReviewLog)) == 0
+        stored_card = fresh_session.get(Card, card.id)
+        assert stored_card is not None
+        assert stored_card.due_at == _NOW
 
 
 def test_review_rejects_missing_fsrs_state(session: Session, service: ReviewService) -> None:

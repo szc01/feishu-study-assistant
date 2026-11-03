@@ -237,6 +237,7 @@ class ReviewLog(Base):
         ),
         Index("ix_review_logs_user_id_reviewed_at", "user_id", "reviewed_at"),
         Index("ix_review_logs_card_id", "card_id"),
+        Index("ix_review_logs_session_id", "session_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -245,6 +246,15 @@ class ReviewLog(Base):
         String(36),
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
+    )
+    session_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey(
+            "review_sessions.id",
+            ondelete="SET NULL",
+            name="fk_review_logs_session_id_review_sessions",
+        ),
+        nullable=True,
     )
     rating: Mapped[int] = mapped_column(Integer, nullable=False)
     reviewed_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)

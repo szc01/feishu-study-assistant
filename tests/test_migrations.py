@@ -247,6 +247,22 @@ def test_head_migration_creates_expected_schema(
     assert review_log_foreign_keys["fk_review_logs_card_id_user_id_cards"][
         "referred_columns"
     ] == ["id", "user_id"]
+    assert review_log_foreign_keys["fk_review_logs_session_id_review_sessions"][
+        "constrained_columns"
+    ] == ["session_id"]
+    assert review_log_foreign_keys["fk_review_logs_session_id_review_sessions"][
+        "referred_columns"
+    ] == ["id"]
+    review_log_columns = {
+        column["name"]: column for column in inspector.get_columns("review_logs")
+    }
+    assert review_log_columns["session_id"]["nullable"] is True
+    review_log_indexes = {
+        index["name"]: index for index in inspector.get_indexes("review_logs")
+    }
+    assert review_log_indexes["ix_review_logs_session_id"]["column_names"] == [
+        "session_id"
+    ]
 
     session_indexes = {
         index["name"]: index for index in inspector.get_indexes("review_sessions")
@@ -315,6 +331,8 @@ def test_head_migration_creates_expected_schema(
         "review_sessions"
     ]
     assert "ON DELETE CASCADE" in table_sql["review_sessions"]
+    assert "fk_review_logs_session_id_review_sessions" in table_sql["review_logs"]
+    assert "ON DELETE SET NULL" in table_sql["review_logs"]
     assert "ck_reminders_status" in table_sql["reminders"]
     assert "ck_reminders_attempts" in table_sql["reminders"]
     assert "uq_reminders_user_date_kind" in table_sql["reminders"]
@@ -858,6 +876,79 @@ def test_0005_upgrade_and_downgrade_preserve_data(
     }
 
 
+def test_0006_upgrade_downgrade_reupgrade_preserves_review_logs(
+    sqlite_database: tuple[str, Path],
+    alembic_config: Config,
+) -> None:
+    database_url, _ = sqlite_database
+    command.upgrade(alembic_config, "0005")
+
+    engine = create_engine_from_url(database_url)
+    try:
+        _seed_legacy_rows(engine)
+    finally:
+        engine.dispose()
+
+    command.upgrade(alembic_config, "0006")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0006"
+    assert counts["review_logs"] == 1
+
+    engine = create_engine_from_url(database_url)
+    try:
+        inspector = inspect(engine)
+        columns = {
+            column["name"]: column for column in inspector.get_columns("review_logs")
+        }
+        indexes = {index["name"] for index in inspector.get_indexes("review_logs")}
+        with engine.connect() as connection:
+            session_id = connection.execute(
+                text("SELECT session_id FROM review_logs")
+            ).scalar_one()
+    finally:
+        engine.dispose()
+
+    assert columns["session_id"]["nullable"] is True
+    assert "ix_review_logs_session_id" in indexes
+    assert session_id is None
+
+    command.downgrade(alembic_config, "0005")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0005"
+    assert counts["review_logs"] == 1
+
+    engine = create_engine_from_url(database_url)
+    try:
+        inspector = inspect(engine)
+        downgraded_columns = {
+            column["name"] for column in inspector.get_columns("review_logs")
+        }
+        downgraded_indexes = {
+            index["name"] for index in inspector.get_indexes("review_logs")
+        }
+        with engine.connect() as connection:
+            legacy_log = connection.execute(
+                text("SELECT id, card_id, user_id, rating FROM review_logs")
+            ).one()
+    finally:
+        engine.dispose()
+
+    assert "session_id" not in downgraded_columns
+    assert "ix_review_logs_session_id" not in downgraded_indexes
+    assert legacy_log[0] == _LEGACY_LOG_ID
+    assert legacy_log[1] == _LEGACY_CARD_ID
+    assert legacy_log[2] == _LEGACY_USER_ID
+    assert legacy_log[3] == 3
+
+    command.upgrade(alembic_config, "0006")
+
+    revision, counts = _database_state(database_url)
+    assert revision == "0006"
+    assert counts["review_logs"] == 1
+
+
 def test_0004_only_one_open_source_per_user(database_engine: Engine) -> None:
     with Session(database_engine) as session:
         first_user = _add_user(session, "ou_open_first")
@@ -1255,6 +1346,65 @@ def test_deleting_source_cascades_cards_review_logs_and_sessions(
         assert session.get(Card, card_id) is None
         assert session.scalar(select(func.count()).select_from(ReviewLog)) == 0
         assert session.get(ReviewSession, review_session_id) is None
+
+
+def test_review_log_session_foreign_key_keeps_log_on_session_delete(
+    database_engine: Engine,
+) -> None:
+    reviewed_at = datetime(2026, 11, 2, 1, 30, tzinfo=UTC)
+    with Session(database_engine) as session:
+        user = _add_user(session, "ou_log_session")
+        source = _add_source(session, user)
+        card = _add_card(session, user, source)
+        review_session = ReviewSession(user_id=user.id, current_card_id=card.id)
+        session.add(review_session)
+        session.flush()
+        log = ReviewLog(
+            card_id=card.id,
+            user_id=user.id,
+            session_id=review_session.id,
+            rating=int(ReviewRating.GOOD),
+            reviewed_at=reviewed_at,
+            due_before=reviewed_at,
+            due_after=reviewed_at,
+        )
+        session.add(log)
+        session.commit()
+        log_id = log.id
+        card_id = card.id
+        user_id = user.id
+        review_session_id = review_session.id
+
+    with Session(database_engine) as session:
+        stored_log = session.get(ReviewLog, log_id)
+        assert stored_log is not None
+        assert stored_log.session_id == review_session_id
+
+    with pytest.raises(IntegrityError), Session(database_engine) as session:
+        session.add(
+            ReviewLog(
+                card_id=card_id,
+                user_id=user_id,
+                session_id="00000000-0000-0000-0000-0000000000ff",
+                rating=int(ReviewRating.GOOD),
+                reviewed_at=reviewed_at,
+                due_before=reviewed_at,
+                due_after=reviewed_at,
+            )
+        )
+        session.commit()
+
+    with Session(database_engine) as session:
+        stored_session = session.get(ReviewSession, review_session_id)
+        assert stored_session is not None
+        session.delete(stored_session)
+        session.commit()
+
+    with Session(database_engine) as session:
+        stored_log = session.get(ReviewLog, log_id)
+        assert stored_log is not None
+        assert stored_log.session_id is None
+        assert stored_log.card_id == card_id
 
 
 def test_review_session_current_card_must_belong_to_same_user(

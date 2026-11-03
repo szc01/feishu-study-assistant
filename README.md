@@ -61,11 +61,13 @@ mkdir -p data
 alembic upgrade head
 ```
 
-迁移必须在部署流程中显式执行，应用启动时不会自动迁移。`alembic upgrade head` 可重复执行，已应用的迁移不会重复写入。当前包含 `0001`（初始结构）、`0002`（用户一致性、状态约束与表结构加固）、`0003`（内容工作流）、`0004`（单用户单 open source）和 `0005`（复习会话复合外键与提醒投递状态）；`0002` 与 `0003` 使用 SQLite batch 模式重建表，均可降级到上一版本。`0003` 为来源增加 `external_message_id` 与 `(user_id, external_message_id)` 唯一约束，为卡片增加 `source_quote`、`confidence`，为事件表增加 `status`、`attempts`、`updated_at`、`last_error_type`；升级时已有事件视为 `completed`，已有来源的消息 ID 与已有卡片的摘录、置信度均为空。降级到 `0002` 时 `discarded` 来源会归一为 `failed`，其余数据保留。
+迁移必须在部署流程中显式执行，应用启动时不会自动迁移。`alembic upgrade head` 可重复执行，已应用的迁移不会重复写入。当前包含 `0001`（初始结构）、`0002`（用户一致性、状态约束与表结构加固）、`0003`（内容工作流）、`0004`（单用户单 open source）、`0005`（复习会话复合外键与提醒投递状态）和 `0006`（复习日志关联会话）；`0002`、`0003`、`0005` 与 `0006` 使用 SQLite batch 模式重建表，均可降级到上一版本。`0003` 为来源增加 `external_message_id` 与 `(user_id, external_message_id)` 唯一约束，为卡片增加 `source_quote`、`confidence`，为事件表增加 `status`、`attempts`、`updated_at`、`last_error_type`；升级时已有事件视为 `completed`，已有来源的消息 ID 与已有卡片的摘录、置信度均为空。降级到 `0002` 时 `discarded` 来源会归一为 `failed`，其余数据保留。
 
 `0004` 增加部分唯一索引 `uq_sources_one_open_per_user ON sources(user_id) WHERE status IN ('pending', 'drafted')`，同一用户最多只能有一条 `pending` 或 `drafted` 来源，`failed`、`accepted`、`discarded` 不占用该约束。升级前如果同一用户已存在多条 open source，`0004` 会因唯一约束失败并保持原 revision，不会删除或静默修改任何数据；需要手动把多余来源改为终态（或只保留一条）后重新执行 `alembic upgrade head`。降级 `0004` 到 `0003` 只删除该索引，保留全部数据。
 
 `0005` 修改 `review_sessions.current_card_id` 为复合外键 `(current_card_id, user_id) -> cards(id, user_id) ON DELETE CASCADE`，替换原先的单列外键；`current_card_id` 仍允许 NULL，非空时卡片必须与 session 属于同一用户，删除当前卡片会级联删除该复习会话（复习历史 `review_logs` 保留）。同时为 `reminders` 增加投递状态：`status`（`delivering` / `sent` / `failed`，默认 `sent`）、`attempts`（默认 1，`>=1`）、`updated_at`（UTC，默认 `CURRENT_TIMESTAMP`）和 `last_error_type`（可空）；已有提醒视为 `sent`。降级 `0005` 会还原单列外键并移除提醒投递列，保留全部数据。
+
+`0006` 为 `review_logs` 增加可空 `session_id`（`String(36)`），并通过单列外键 `fk_review_logs_session_id_review_sessions` 引用 `review_sessions.id`，删除会话时 `ON DELETE SET NULL`，复习日志本身保留。该列建立索引 `ix_review_logs_session_id`。升级前已有的日志 `session_id` 保持 NULL，不做基于时间的回填，避免把历史评分错误归入某个会话。降级 `0006` 只删除索引、外键和列，保留全部日志数据。
 
 ```bash
 alembic current
@@ -121,7 +123,7 @@ FSRS 内部 `card_id` 由卡片 UUID 确定性转换（`UUID(card_uuid).int`）�
 
 - `activate_card(session, *, card_id, user_id, now=None)`：仅 `DRAFT` 卡片可首次激活为 `ACTIVE`，初始化 FSRS、写入 `cards.fsrs` 并将 `due_at` 设为 FSRS 到期时间；已激活卡片重复调用是幂等的，不会重置进度或修改到期时间；`SUSPENDED`、`DELETED`、不存在或其他用户的卡片会被拒绝；`DRAFT` 但已存在 FSRS 数据视为损坏并拒绝覆盖。
 - `activate_source_cards(session, *, source_id, user_id, now=None, commit=True)`：按 `created_at`、`id` 顺序激活同一来源下所有 `DRAFT` 卡片，返回本次新激活数量；已激活卡片跳过且不修改到期时间，遇到非法状态或损坏 FSRS 时整批回滚。`commit=False` 时服务自身不提交，由调用方在同一会话中继续写入并最终提交；异常时服务仍会回滚当前事务。PR5A 的 `/accept` 使用 `commit=False` 与来源状态更新组成单个事务。
-- `review_card(session, *, card_id, user_id, rating, reviewed_at=None)`：仅 `ACTIVE` 且已到期的卡片可复习，未到期返回 `CardNotDueError`，不做提前复习。校验存储的 FSRS 状态与 `cards.due_at` 一致后调用官方调度器，更新 `cards.fsrs`、`cards.due_at`、`cards.updated_at`，并写入一条 `review_logs`（评分、复习时间、评分前后到期时间）；任一步失败时卡片与日志一起回滚。
+- `review_card(session, *, card_id, user_id, rating, reviewed_at=None, commit=True, review_session_id=None)`：仅 `ACTIVE` 且已到期的卡片可复习，未到期返回 `CardNotDueError`，不做提前复习。校验存储的 FSRS 状态与 `cards.due_at` 一致后调用官方调度器，更新 `cards.fsrs`、`cards.due_at`、`cards.updated_at`，并写入一条 `review_logs`（评分、复习时间、评分前后到期时间）；任一步失败时卡片与日志一起回滚。传入 `review_session_id` 时必须存在且属于同一用户，否则抛出 `InvalidReviewSessionError("复习会话无效")`；日志写入 `session_id`。默认 `None` 保持直接复习兼容，此时日志的 `session_id` 为 NULL。
 - `list_due_cards(session, *, user_id, now=None, limit=20)`：只返回 `ACTIVE`、`due_at` 非空且 `<= now` 的卡片，按 `due_at`、`id` 升序稳定排序，`limit` 限制为 1–50；只读取数据库，不修改状态。
 
 评分使用 1–4 的整数枚举，与 FSRS 官方评分一一对应：
@@ -269,13 +271,14 @@ PR5B 实现 `/review`、`/answer`、`/rate`、`/stop`、`/retry` 命令，以及
 3. **评分（`/rate 1-4` 或 `/1`–`/4`）**：
    - 必须有 `active` 会话且 `step=awaiting_rating`。
    - 使用 `normalize_review_rating` 校验评分（1–4 整数）。
-   - 调用 `ReviewService.review_card(..., commit=False)` 更新卡片 FSRS 状态和写入 `review_log`，但不提交。
+   - 调用 `ReviewService.review_card(..., commit=False, review_session_id=session.id)` 更新卡片 FSRS 状态并写入关联当前会话的 `review_log`，但不提交。
    - 在同一事务中查询下一张到期卡片（排除当前卡片）：
      - 有下一张：`current_card_id=next.id`、`step=awaiting_review`、`version+1`。
      - 无下一张：`status=completed`、`current_card_id=None`、`version+1`。
    - 卡片、`review_log`、会话一并提交；任一步失败全部回滚。
    - 有下一张时返回问题提示；无下一张时返回完成摘要（已复习/剩余到期）。
    - 重复评分（会话已完成后再次 `/rate`）返回固定提示，不写入重复 `review_log`。
+   - 已复习计数只统计 `review_logs.session_id = 当前会话 ID` 的记录；`session_id` 为 NULL 的直接复习日志和其他会话的日志不计入，问题、答案、完成摘要与 `/stop` 摘要保持同一口径。
 
 4. **结束复习（`/stop`）**：
    - `active` 会话存在时：`status=abandoned`、`current_card_id=None`、`version+1`，提交。
@@ -295,9 +298,16 @@ PR5B 实现 `/review`、`/answer`、`/rate`、`/stop`、`/retry` 命令，以及
 
 **`ReviewService.review_card` 事务扩展：**
 
-- 新增 `commit: bool = True` 参数；默认行为不变。
+- 新增 `commit: bool = True` 和 `review_session_id: str | None = None` 参数；默认行为不变。
+- `review_session_id` 非空时先校验会话存在且 `user_id` 一致，否则抛出固定文案的 `InvalidReviewSessionError`，不写入日志。
 - `commit=False` 时服务不自行提交，由调用方在同一事务中继续更新 `ReviewSession` 并最终提交。
 - 异常时仍回滚，保证卡片、FSRS、`due_at`、`review_log` 和会话一致性。
+
+**复习日志与会话关联：**
+
+- `review_logs.session_id` 可空，引用 `review_sessions.id`，删除会话时置 NULL，日志保留。
+- `ReviewSessionService` 的 `_reviewed_count` 只统计当前会话 `session_id` 的日志，不再使用 `reviewed_at >= created_at` 推断。
+- 迁移前已有的日志不回填，`session_id` 保持 NULL。
 
 ### 每日提醒
 
@@ -332,6 +342,8 @@ PR5B 实现 `/review`、`/answer`、`/rate`、`/stop`、`/retry` 命令，以及
 - 每 60 秒运行一次 `ReminderService.run_once`。
 - `max_instances=1`、`coalesce=True`、`misfire_grace_time=30`。
 - `start`/`stop`/`shutdown` 幂等。
+- `stop()` 使用 `shutdown(wait=True)`，等待运行中的提醒任务结束后再释放数据库和飞书 client。
+- `start()` 中 `add_job` 或 `scheduler.start()` 失败时立即调用 `shutdown(wait=True)` 清理；对象随后不可再次 `start`，再次 `stop` 不会重复 shutdown。清理自身异常只记录异常类型，原始启动异常继续向上抛出。
 - 测试使用 fake scheduler 或直接测试服务，不启动真实 APScheduler 后台线程。
 
 **Worker 集成：**
@@ -339,7 +351,7 @@ PR5B 实现 `/review`、`/answer`、`/rate`、`/stop`、`/retry` 命令，以及
 - Worker `main` 创建顺序：DB + schema → CardGenerator → AsyncWorkflowExecutor → Feishu Client → ReviewService + ReviewSessionService → StudyWorkflowService → Handler → ReminderService + ReminderScheduler → Runtime。
 - 启动顺序：`reminder_scheduler.start()` → `runtime.start()`。
 - 关闭顺序：`reminder_scheduler.stop()` → `runtime.close()` → generator close via executor → `executor.close()` → `database.dispose()`。
-- Scheduler 启动失败时关闭已创建资源；关闭异常只记录类型，不阻断后续释放。
+- Scheduler 启动失败时会先执行 `shutdown(wait=True)` 清理，再关闭已创建资源；关闭异常只记录类型，不阻断后续释放。
 
 ### /retry 与 /discard 扩展
 
@@ -385,7 +397,7 @@ ruff check .
 mypy app
 ```
 
-测试全部使用 `pytest` 临时目录中的 SQLite 数据库，不读取或修改 `data/study.db`，也不访问真实飞书、模型或用户数据；LLM 适配器测试使用 `httpx.MockTransport` 和注入的 sleep，不会发出真实网络请求。飞书测试使用普通 dict 或离线构造的 SDK 事件对象，client、runtime、generator 和 executor 均通过 fake 注入，不启动真实长连接，也不访问飞书 API；执行器测试等待真实线程任务完成，但只执行短协程，不等待真实 AI。迁移测试覆盖 `0003` 的升级、降级、再次升级、数据保留、唯一约束和 CHECK 约束。临时数据库文件在测试结束后清理。
+测试全部使用 `pytest` 临时目录中的 SQLite 数据库，不读取或修改 `data/study.db`，也不访问真实飞书、模型或用户数据；LLM 适配器测试使用 `httpx.MockTransport` 和注入的 sleep，不会发出真实网络请求。飞书测试使用普通 dict 或离线构造的 SDK 事件对象，client、runtime、generator 和 executor 均通过 fake 注入，不启动真实长连接，也不访问飞书 API；执行器测试等待真实线程任务完成，但只执行短协程，不等待真实 AI。迁移测试覆盖 `0003`、`0005` 与 `0006` 的升级、降级、再次升级、数据保留、唯一约束、CHECK 约束以及 `review_logs.session_id` 外键与索引。提醒调度器测试使用 fake scheduler，不启动后台线程。临时数据库文件在测试结束后清理。
 
 ## 构建
 
@@ -421,7 +433,7 @@ tests/               测试
 - `users`：渠道、外部 ID、聊天 ID、时区、提醒时间、每日新卡上限
 - `sources`：原始学习内容、飞书消息 ID 及处理状态（`pending`、`drafted`、`accepted`、`discarded`、`failed`）
 - `cards`：正反面、标签 JSON、来源摘录、置信度、状态、FSRS JSON、到期时间
-- `review_logs`：评分、复习时间、评分前后到期时间
+- `review_logs`：评分、复习时间、评分前后到期时间、可空 `session_id`（关联产生该评分的复习会话）
 - `review_sessions`：当前卡片、步骤（`awaiting_review`、`answer_revealed`、`awaiting_rating`）、版本号；每个用户最多一个活动会话
 - `processed_events`：事件 ID、状态（`processing`、`completed`、`failed`）、尝试次数、更新时间与最近错误类型
 - `reminders`：用户、本地日期、提醒类型、发送时间

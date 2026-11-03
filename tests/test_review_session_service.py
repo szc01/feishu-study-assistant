@@ -137,6 +137,50 @@ def _active_session(database: Database, user_id: str) -> ReviewSession | None:
         )
 
 
+def _other_session(
+    database: Database,
+    user_id: str,
+    *,
+    status: ReviewSessionStatus = ReviewSessionStatus.COMPLETED,
+    created_at: datetime = NOW,
+) -> str:
+    with database.session() as session:
+        review_session = ReviewSession(
+            user_id=user_id,
+            step=ReviewStep.AWAITING_REVIEW,
+            version=1,
+            status=status,
+            created_at=created_at,
+            updated_at=created_at,
+        )
+        session.add(review_session)
+        session.commit()
+        return review_session.id
+
+
+def _insert_log(
+    database: Database,
+    *,
+    user_id: str,
+    card_id: str,
+    session_id: str | None,
+    reviewed_at: datetime = NOW,
+) -> None:
+    with database.session() as session:
+        session.add(
+            ReviewLog(
+                card_id=card_id,
+                user_id=user_id,
+                session_id=session_id,
+                rating=int(ReviewRating.GOOD),
+                reviewed_at=reviewed_at,
+                due_before=reviewed_at,
+                due_after=reviewed_at,
+            )
+        )
+        session.commit()
+
+
 def _started(service: ReviewSessionService, user_id: str) -> ReviewPrompt:
     prompt = service.start(user_id)
     assert prompt.kind is ReviewPromptKind.QUESTION
@@ -611,7 +655,7 @@ def test_rate_abandons_session_when_card_is_not_active(
     assert session.version == 3
 
 
-def test_reviewed_count_excludes_logs_before_session_created(
+def test_reviewed_count_excludes_direct_logs_without_session_id(
     service: ReviewSessionService,
     database: Database,
 ) -> None:
@@ -641,6 +685,127 @@ def test_reviewed_count_excludes_logs_before_session_created(
 
     assert prompt.reviewed_count == 0
     assert prompt.remaining_due_count == 1
+
+
+def test_reviewed_count_ignores_logs_from_other_sessions(
+    service: ReviewSessionService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _active_card(
+        database,
+        user_id=user_id,
+        front="旧会话卡片",
+        activated_at=NOW - timedelta(hours=2),
+    )
+    _started(service, user_id)
+    service.reveal(user_id)
+    summary = service.rate(user_id, int(ReviewRating.GOOD))
+    assert isinstance(summary, ReviewSummary)
+    assert summary.reviewed_count == 1
+
+    second_card_id = _active_card(
+        database,
+        user_id=user_id,
+        front="新会话卡片",
+        activated_at=NOW - timedelta(hours=1),
+    )
+    prompt = _started(service, user_id)
+
+    assert prompt.card_id == second_card_id
+    assert prompt.reviewed_count == 0
+    stopped = service.stop(user_id)
+    assert stopped.reviewed_count == 0
+
+
+def test_reviewed_count_tracks_current_session_ratings(
+    service: ReviewSessionService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    for index in range(3):
+        _active_card(
+            database,
+            user_id=user_id,
+            front=f"卡片 {index}",
+            activated_at=NOW - timedelta(hours=1),
+        )
+
+    first = _started(service, user_id)
+    assert first.reviewed_count == 0
+
+    service.reveal(user_id)
+    second = service.rate(user_id, int(ReviewRating.GOOD))
+    assert isinstance(second, ReviewPrompt)
+    assert second.reviewed_count == 1
+
+    service.reveal(user_id)
+    third = service.rate(user_id, int(ReviewRating.GOOD))
+    assert isinstance(third, ReviewPrompt)
+    assert third.reviewed_count == 2
+
+    service.reveal(user_id)
+    summary = service.rate(user_id, int(ReviewRating.GOOD))
+    assert isinstance(summary, ReviewSummary)
+    assert summary.reviewed_count == 3
+
+
+def test_reviewed_count_ignores_same_time_logs_from_other_session(
+    service: ReviewSessionService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    other_card_id = _active_card(
+        database,
+        user_id=user_id,
+        front="其他会话卡片",
+        activated_at=NOW - timedelta(hours=2),
+    )
+    other_session_id = _other_session(database, user_id, created_at=NOW)
+    _insert_log(
+        database,
+        user_id=user_id,
+        card_id=other_card_id,
+        session_id=other_session_id,
+        reviewed_at=NOW,
+    )
+
+    prompt = _started(service, user_id)
+
+    assert prompt.reviewed_count == 0
+
+
+def test_stop_excludes_direct_logs_without_session(
+    service: ReviewSessionService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    direct_card_id = _active_card(
+        database,
+        user_id=user_id,
+        front="直接复习卡片",
+        activated_at=NOW - timedelta(hours=2),
+    )
+    with database.session() as session:
+        ReviewService().review_card(
+            session,
+            card_id=direct_card_id,
+            user_id=user_id,
+            rating=ReviewRating.GOOD,
+            reviewed_at=NOW - timedelta(minutes=10),
+        )
+    _active_card(
+        database,
+        user_id=user_id,
+        front="会话卡片",
+        activated_at=NOW - timedelta(hours=1),
+    )
+    _started(service, user_id)
+
+    summary = service.stop(user_id)
+
+    assert summary.reviewed_count == 0
+    assert summary.session_stopped is True
 
 
 def test_sessions_and_due_cards_are_scoped_by_user(

@@ -5,13 +5,14 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import Card, ReviewLog
+from app.db.models import Card, ReviewLog, ReviewSession
 from app.domain.types import CardStatus, ReviewRating, utc_now
 from app.scheduling.errors import (
     CardNotDueError,
     CardNotFoundError,
     CardNotReviewableError,
     InvalidFsrsStateError,
+    InvalidReviewSessionError,
 )
 from app.scheduling.fsrs_adapter import FsrsAdapter, normalize_utc
 from app.scheduling.rating import normalize_review_rating
@@ -108,9 +109,12 @@ class ReviewService:
         rating: ReviewRating,
         reviewed_at: datetime | None = None,
         commit: bool = True,
+        review_session_id: str | None = None,
     ) -> ReviewResult:
         review_time = utc_now() if reviewed_at is None else normalize_utc(reviewed_at)
         rating_value = normalize_review_rating(rating)
+        if review_session_id is not None:
+            self._validate_review_session(session, review_session_id, user_id)
 
         card = self._get_card(session, card_id=card_id, user_id=user_id)
         if card.status != CardStatus.ACTIVE:
@@ -134,6 +138,7 @@ class ReviewService:
             review_log = ReviewLog(
                 card_id=card.id,
                 user_id=user_id,
+                session_id=review_session_id,
                 rating=int(rating_value),
                 reviewed_at=review_time,
                 due_before=due_before,
@@ -221,3 +226,18 @@ class ReviewService:
         if card is None:
             raise CardNotFoundError("卡片不存在")
         return card
+
+    @staticmethod
+    def _validate_review_session(
+        session: Session,
+        review_session_id: str,
+        user_id: str,
+    ) -> None:
+        review_session = session.scalar(
+            select(ReviewSession).where(
+                ReviewSession.id == review_session_id,
+                ReviewSession.user_id == user_id,
+            )
+        )
+        if review_session is None:
+            raise InvalidReviewSessionError("复习会话无效")
