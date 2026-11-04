@@ -50,10 +50,10 @@ class FeishuMessageHandler:
         self._workflow = workflow
         self._executor = executor
 
-    def handle(self, message: IncomingTextMessage) -> None:
+    def handle(self, message: IncomingTextMessage) -> bool:
         claim = self._claim(message)
         if claim is None:
-            return
+            return False
         coro = self._process(message, claim)
         try:
             self._executor.submit(coro)
@@ -65,6 +65,8 @@ class FeishuMessageHandler:
                 message.event_id,
                 type(exc).__name__,
             )
+            return False
+        return True
 
     def recover_pending_events(self, *, limit: int = 50) -> int:
         with self._database.session() as session:

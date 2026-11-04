@@ -94,13 +94,15 @@ def dispatch_message_event(payload: object, handler: FeishuMessageHandler) -> No
         return
 
     try:
-        handler.handle(message)
+        submitted = handler.handle(message)
     except Exception as exc:
         logger.error(
             "飞书事件处理失败 event_id=%s error_type=%s",
             message.event_id,
             type(exc).__name__,
         )
+        return
+    if not submitted:
         return
     logger.info("飞书事件已入队 event_id=%s", message.event_id)
 

@@ -300,7 +300,7 @@ def test_handle_returns_before_workflow_runs(
         executor=executor,
     )
 
-    handler.handle(_message(text="私密学习内容"))
+    assert handler.handle(_message(text="私密学习内容")) is True
 
     assert executor.submitted == 1
     assert workflow.calls == []
@@ -334,8 +334,8 @@ def test_duplicate_handle_does_not_submit_second_coroutine(
     )
     message = _message()
 
-    handler.handle(message)
-    handler.handle(message)
+    assert handler.handle(message) is True
+    assert handler.handle(message) is False
 
     assert executor.submitted == 1
     assert workflow.calls == []
@@ -403,8 +403,9 @@ def test_submit_failure_marks_event_failed_and_logs_safely(
     message = _message(text="SECRET-MESSAGE-BODY")
 
     with caplog.at_level(logging.ERROR, logger="app.channels.feishu.handler"):
-        handler.handle(message)
+        submitted = handler.handle(message)
 
+    assert submitted is False
     assert executor.submitted == 1
     assert inspect.getcoroutinestate(executor.coroutines[0]) == inspect.CORO_CLOSED
     event = _event(database)
@@ -475,8 +476,9 @@ def test_mark_failed_error_leaves_processing_event_recoverable(
     message = _message(text="SECRET-MESSAGE-BODY")
 
     with caplog.at_level(logging.ERROR, logger="app.channels.feishu.handler"):
-        handler.handle(message)
+        submitted = handler.handle(message)
 
+    assert submitted is False
     event = _event(database)
     assert event is not None
     assert event.status is ProcessedEventStatus.PROCESSING

@@ -16,6 +16,7 @@ from alembic import command
 from alembic.config import Config
 from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 from lark_oapi.core.enum import LogLevel
+from sqlalchemy import select
 
 from app.channels.base import OutgoingText
 from app.channels.feishu.errors import FeishuWorkerError
@@ -34,6 +35,7 @@ from app.channels.feishu.worker import (
 )
 from app.config import Settings
 from app.db.engine import create_engine_from_url
+from app.db.models import ProcessedEvent
 from app.db.session import Database
 from app.scheduling.reminders import ReminderService
 
@@ -195,13 +197,17 @@ class FakeScheduler:
 
 @dataclass
 class FakeHandler:
+    results: list[bool] = field(default_factory=list)
     error: Exception | None = None
     messages: list[Any] = field(default_factory=list)
 
-    def handle(self, message: Any) -> None:
+    def handle(self, message: Any) -> bool:
         self.messages.append(message)
         if self.error is not None:
             raise self.error
+        if self.results:
+            return self.results.pop(0)
+        return True
 
 
 class DummySender:
@@ -1323,6 +1329,70 @@ def test_dispatch_logs_successful_enqueue_without_completion(
     assert "飞书事件已入队" in caplog.text
     assert "飞书事件处理完成" not in caplog.text
     assert "/ping" not in caplog.text
+
+
+def test_dispatch_does_not_log_enqueue_when_handler_returns_false(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    handler = FakeHandler(results=[False])
+
+    with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
+        dispatch_message_event(_payload(text="SECRET-BODY"), handler)
+
+    assert len(handler.messages) == 1
+    assert "飞书事件已入队" not in caplog.text
+    assert "SECRET-BODY" not in caplog.text
+
+
+def test_dispatch_logs_enqueue_only_for_first_duplicate_delivery(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    handler = FakeHandler(results=[True, False])
+
+    with caplog.at_level(logging.INFO, logger="app.channels.feishu.worker"):
+        dispatch_message_event(_payload(), handler)
+        dispatch_message_event(_payload(), handler)
+
+    assert len(handler.messages) == 2
+    assert caplog.text.count("飞书事件已入队") == 1
+
+
+class RejectingExecutor:
+    def submit(self, coro: Any) -> Future[None]:
+        raise RuntimeError("SECRET-SUBMIT-DETAIL")
+
+    def close(self) -> None:
+        pass
+
+
+def test_dispatch_submit_failure_logs_failure_without_enqueue_or_secrets(
+    migrated_database: tuple[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database_url, _ = migrated_database
+    database = Database(create_engine_from_url(database_url))
+    handler = FeishuMessageHandler(
+        database=database,
+        sender=DummySender(),
+        workflow=DummyWorkflow(),
+        executor=RejectingExecutor(),
+    )
+
+    try:
+        with caplog.at_level(logging.INFO):
+            dispatch_message_event(_payload(text="SECRET-MESSAGE-BODY"), handler)
+
+        with database.session() as session:
+            event = session.scalar(select(ProcessedEvent))
+        assert event is not None
+        assert event.claim_token is not None
+        assert "飞书事件提交失败" in caplog.text
+        assert "飞书事件已入队" not in caplog.text
+        assert "SECRET-MESSAGE-BODY" not in caplog.text
+        assert event.claim_token not in caplog.text
+        assert "SECRET-SUBMIT-DETAIL" not in caplog.text
+    finally:
+        database.dispose()
 
 
 def test_run_returns_exit_codes(monkeypatch: pytest.MonkeyPatch) -> None:
