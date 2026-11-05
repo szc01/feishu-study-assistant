@@ -2,6 +2,63 @@
 
 当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期、PR4 飞书机器人基础能力、PR5A 内容工作流、PR5B 复习会话和每日提醒，以及 PR6 生产部署与运维：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、学习内容转卡片草稿、`/pending` / `/accept` / `/discard`、`/review` / `/answer` / `/rate` / `/stop` / `/retry`、复习会话状态机、每日飞书提醒、事件租约、每次投递两次尝试、最多 5 次总尝试与启动恢复。AI 调用在独立线程执行，不阻塞飞书长连接回调。每日提醒由 APScheduler 在 worker 进程内调度，仅运行在飞书 worker，不随 FastAPI 启动。PR6 增加 Docker Compose、systemd 单元、生产预检、SQLite 在线备份与运维文档。PR7A 增加可恢复事件收件箱：持久化事件 payload、claim token，并在 worker 启动时恢复遗留事件；投递语义为 at-least-once。群聊 @机器人、交互卡片按钮、管理页面与完整 outbox 尚未实现。
 
+## 系统架构
+
+```mermaid
+flowchart LR
+    User["飞书用户<br/>私聊文本与命令"]
+
+    subgraph Feishu["飞书开放平台"]
+        Event["im.message.receive_v1"]
+        Reply["消息回复与卡片发送"]
+    end
+
+    LLM["OpenAI-compatible API<br/>DeepSeek 等"]
+
+    subgraph Host["Ubuntu 云服务器 / Docker Compose"]
+        subgraph Worker["Feishu Worker 单实例"]
+            WS["长连接客户端<br/>自动重连"]
+            Handler["消息解析与 Handler<br/>同步 claim"]
+            Executor["AsyncWorkflowExecutor<br/>独立线程与事件循环"]
+            Workflow["StudyWorkflowService<br/>卡片、复习与命令"]
+            Review["ReviewSessionService<br/>FSRS 排期"]
+            Scheduler["APScheduler<br/>每日提醒"]
+        end
+
+        DB[("SQLite WAL<br/>Docker 命名卷")]
+        Health["FastAPI<br/>/healthz"]
+        Backup["每日备份任务"]
+        BackupDir[("备份目录<br/>0700 / 0600")]
+
+        User -->|"发送私聊消息"| Event
+        Event -->|"出站长连接推送"| WS
+        WS --> Handler
+        Handler -->|"payload + claim token"| DB
+        Handler -->|"提交已领取事件"| Executor
+        Executor --> Workflow
+        Workflow --> Review
+        Workflow -->|"结构化卡片请求"| LLM
+        LLM -->|"JSON 卡片结果"| Workflow
+        Review --> DB
+        Workflow -->|"文本或交互卡片"| Reply
+        Reply --> User
+        Scheduler -->|"查询到期卡片"| DB
+        Scheduler -->|"每日提醒"| Reply
+        Health --> DB
+        Backup -->|"SQLite 在线备份 API"| DB
+        Backup --> BackupDir
+    end
+```
+
+关键约束：
+
+- Feishu worker 必须单实例运行；多实例会重复消费事件、回复和提醒。
+- 飞书连接由 worker 主动建立，生产服务器不需要开放入站 HTTP 端口。
+- Handler 在飞书回调返回前同步持久化 payload 与 claim token，AI 和业务处理随后进入独立 executor。
+- SQLite 使用 WAL、外键和事务保证一致性，适用于单机部署，不支持水平扩容。
+- FastAPI 与 worker 是独立进程；当前 FastAPI 只提供健康检查，不运行业务定时任务。
+- 每日备份由 cron 或 timer 触发，备份文件与运行数据库分离保存。
+
 ## 环境要求
 
 - Python 3.12（`pyproject.toml` 要求 `>=3.12`）
