@@ -1521,3 +1521,55 @@ async def test_delete_commit_failure_rolls_back_and_hides_card_content(
     assert "SECRET-QUESTION" not in caplog.text
     assert "SECRET-ANSWER" not in caplog.text
     assert "forced delete commit failure" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_delete_confirm_rejects_historical_discarded_draft(
+    workflow: StudyWorkflowService,
+    database: Database,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    user_id = _user(database)
+    source_id = _add_source(
+        database,
+        user_id=user_id,
+        message_id=None,
+        text="SECRET-SOURCE",
+        status=SourceStatus.DRAFTED,
+    )
+    card_id = _add_card(
+        database,
+        user_id=user_id,
+        source_id=source_id,
+        front="SECRET-OLD-QUESTION",
+    )
+    with database.session() as session:
+        card = session.get(Card, card_id)
+        assert card is not None
+        card.back = "SECRET-OLD-ANSWER"
+        card.tags = ["SECRET-OLD-TAG"]
+        session.commit()
+
+    discarded = await _send(workflow, user_id, text="/discard")
+    assert discarded == OutgoingText(text=DISCARDED_TEXT)
+
+    with caplog.at_level(logging.DEBUG):
+        content = await _send(
+            workflow,
+            user_id,
+            text=f"/delete {_short_id(card_id)} confirm",
+        )
+
+    assert content == OutgoingText(text=CARD_NOT_FOUND_TEXT)
+    draft = next(card for card in _cards(database, user_id) if card.id == card_id)
+    assert draft.status is CardStatus.DELETED
+    assert draft.front == "SECRET-OLD-QUESTION"
+    assert draft.back == "SECRET-OLD-ANSWER"
+    assert draft.tags == ["SECRET-OLD-TAG"]
+    for secret in (
+        "SECRET-OLD-QUESTION",
+        "SECRET-OLD-ANSWER",
+        "SECRET-OLD-TAG",
+        "SECRET-SOURCE",
+    ):
+        assert secret not in caplog.text

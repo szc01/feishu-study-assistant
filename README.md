@@ -71,7 +71,7 @@
 ## 最近验收结果
 
 ```text
-自动化测试：755 passed, 5 skipped
+自动化测试：766 passed, 5 skipped
 覆盖率：约 94%
 Python 源码：54 个文件通过 mypy
 数据库迁移：0007 (head)
@@ -444,9 +444,9 @@ python -m app.channels.feishu.worker
 
 命令会去除首尾空白且大小写不敏感。未知命令返回固定提示，不回显用户输入。群聊消息直接忽略；群聊 @机器人、`card.action.trigger` 和按钮交互尚未实现。
 
-卡片短编号取 UUID 去掉连字符后的前 12 位小写十六进制字符；`/delete` 接受 8–32 位十六进制前缀。预览只匹配当前用户的 `active` 卡片；confirm 为支持重试幂等，可匹配当前用户的 `active` 卡片或无内容删除标记，但 draft、suspended 等其他状态不参与匹配。编号冲突时返回固定提示且不修改任何数据；`/cards` 只列出当前用户的 `active` 卡片，所有响应都不显示完整 UUID、open_id 或 chat_id。
+卡片短编号取 UUID 去掉连字符后的前 12 位小写十六进制字符；`/delete` 接受 8–32 位十六进制前缀。预览只匹配当前用户的 `active` 卡片；confirm 为支持重试幂等，可匹配当前用户的 `active` 卡片或经 `/delete` 清理的无内容删除标记，但 draft、suspended 以及 `/discard` 产生的普通 deleted 草稿不参与匹配。编号冲突时返回固定提示且不修改任何数据；`/cards` 只列出当前用户的 `active` 卡片，所有响应都不显示完整 UUID、open_id 或 chat_id。
 
-`/delete <编号> confirm` 在同一事务内清除卡片正文并保留无内容删除标记：`front` / `back` 置空，`tags`、`source_quote`、`confidence`、`fsrs`、`due_at` 清空，同时物理删除该卡的复习历史；如果该卡正被复习会话使用，所有关联会话会标记为 `abandoned`、清空 `current_card_id` 并递增版本。首次删除和重复 confirm 都返回相同的幂等成功结果，因此 Feishu 回复失败后的事件重试不会退化为“卡片不存在”。删除只作用于卡片，不会删除 `sources.content` 中的原学习材料或既有备份，也不会修改提醒历史；后续 `/cards`、`/review` 和每日到期数量自然不再包含该卡。来源原文管理留待后续 `/sources`、`/delete-source` 单独设计，本功能不会静默删除来源。
+`/delete <编号> confirm` 在同一事务内清除卡片正文并保留无内容删除标记：`front` / `back` 置空，`tags`、`source_quote`、`confidence`、`fsrs`、`due_at` 清空，同时物理删除该卡的复习历史；如果该卡正被复习会话使用，所有关联会话会标记为 `abandoned`、清空 `current_card_id` 并递增版本。首次删除和重复 confirm 都返回相同的幂等成功结果，因此 Feishu 回复失败后的事件重试不会退化为“卡片不存在”。`deleted` 状态本身不等于安全 tombstone：`/discard` 产生的历史 deleted 草稿仍保留正文，不会被 `/delete` 视为删除成功，也不参与编号冲突；只有 `front` / `back` 为空且 `tags`、`source_quote`、`confidence`、`fsrs`、`due_at` 全部清空的 deleted 卡片才支持幂等 confirm。本功能不是安全擦除，不清理 SQLite 空闲页、WAL 或历史备份；删除只作用于卡片，不会删除 `sources.content` 中的原学习材料或既有备份，也不会修改提醒历史。后续 `/cards`、`/review` 和每日到期数量自然不再包含已清理卡片。来源原文管理留待后续 `/sources`、`/delete-source` 单独设计，本功能不会静默删除来源。
 
 帮助卡片和草稿摘要卡片只包含标题、说明和纯文本元素，不包含按钮或回调数据，因此 PR5A 仍不实现 `card.action.trigger`。
 

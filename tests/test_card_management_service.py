@@ -682,3 +682,201 @@ def test_operations_do_not_log_card_or_source_content(
         "SECRET-SOURCE",
     ):
         assert secret not in caplog.text
+
+
+def test_contentful_deleted_draft_is_not_a_tombstone(
+    database: Database,
+    service: CardManagementService,
+) -> None:
+    user_id = _user(database)
+    card_id = _active_card(
+        database,
+        user_id=user_id,
+        status=CardStatus.DELETED,
+        front="历史草稿问题",
+        back="历史草稿答案",
+        tags=["历史标签"],
+        source_quote="历史引用",
+        confidence=Confidence.LOW,
+        due_at=None,
+    )
+
+    with pytest.raises(CardNotFoundError):
+        service.delete_active_card(user_id, _short_id(card_id), NOW)
+
+    card = _card(database, card_id)
+    assert card is not None
+    assert card.status is CardStatus.DELETED
+    assert card.front == "历史草稿问题"
+    assert card.back == "历史草稿答案"
+    assert card.tags == ["历史标签"]
+    assert card.source_quote == "历史引用"
+    assert card.confidence is Confidence.LOW
+
+
+def test_active_card_wins_over_two_contentful_deleted_drafts(
+    database: Database,
+    service: CardManagementService,
+) -> None:
+    user_id = _user(database)
+    active_id = "cccccccc-0000-0000-0000-000000000001"
+    first_draft_id = "cccccccc-1111-0000-0000-000000000002"
+    second_draft_id = "cccccccc-2222-0000-0000-000000000003"
+    _active_card(database, user_id=user_id, card_id=active_id, front="活跃卡片")
+    _active_card(
+        database,
+        user_id=user_id,
+        card_id=first_draft_id,
+        status=CardStatus.DELETED,
+        front="旧草稿一",
+        back="旧答案一",
+        tags=["旧标签一"],
+        due_at=None,
+    )
+    _active_card(
+        database,
+        user_id=user_id,
+        card_id=second_draft_id,
+        status=CardStatus.DELETED,
+        front="旧草稿二",
+        back="旧答案二",
+        tags=["旧标签二"],
+        due_at=None,
+    )
+
+    result = service.delete_active_card(user_id, "cccccccc", NOW + timedelta(minutes=1))
+
+    active = _card(database, active_id)
+    first_draft = _card(database, first_draft_id)
+    second_draft = _card(database, second_draft_id)
+    assert result.already_deleted is False
+    assert active is not None
+    assert active.status is CardStatus.DELETED
+    assert active.front == ""
+    assert first_draft is not None
+    assert first_draft.status is CardStatus.DELETED
+    assert first_draft.front == "旧草稿一"
+    assert first_draft.tags == ["旧标签一"]
+    assert second_draft is not None
+    assert second_draft.front == "旧草稿二"
+    assert second_draft.tags == ["旧标签二"]
+
+
+def test_active_and_real_tombstone_same_prefix_is_ambiguous(
+    database: Database,
+    service: CardManagementService,
+) -> None:
+    user_id = _user(database)
+    active_id = "dddddddd-0000-0000-0000-000000000001"
+    tombstone_id = "dddddddd-1111-0000-0000-000000000002"
+    _active_card(database, user_id=user_id, card_id=active_id, front="活跃卡片")
+    _active_card(database, user_id=user_id, card_id=tombstone_id)
+    first_moment = NOW + timedelta(minutes=1)
+    service.delete_active_card(
+        user_id,
+        _short_id(tombstone_id),
+        first_moment,
+    )
+    tombstone_before = _card(database, tombstone_id)
+
+    with pytest.raises(CardReferenceAmbiguousError):
+        service.delete_active_card(
+            user_id,
+            "dddddddd",
+            NOW + timedelta(hours=1),
+        )
+
+    active = _card(database, active_id)
+    tombstone_after = _card(database, tombstone_id)
+    assert active is not None
+    assert active.status is CardStatus.ACTIVE
+    assert tombstone_before is not None
+    assert tombstone_after is not None
+    assert tombstone_after.status is CardStatus.DELETED
+    assert tombstone_after.updated_at == tombstone_before.updated_at
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    [
+        {"back": "SECRET-OLD-ANSWER"},
+        {"tags": ["SECRET-OLD-TAG"]},
+        {"source_quote": "SECRET-OLD-QUOTE"},
+        {"confidence": Confidence.HIGH},
+        {"fsrs": {"secret": "SECRET-OLD-FSRS"}},
+        {"due_at": NOW - timedelta(minutes=1)},
+    ],
+)
+def test_partially_cleared_deleted_card_is_not_a_tombstone(
+    database: Database,
+    service: CardManagementService,
+    leftover: dict[str, Any],
+) -> None:
+    user_id = _user(database)
+    values: dict[str, Any] = {
+        "back": "",
+        "tags": [],
+        "source_quote": None,
+        "confidence": None,
+        "fsrs": None,
+        "due_at": None,
+    }
+    values.update(leftover)
+    card_id = _active_card(
+        database,
+        user_id=user_id,
+        status=CardStatus.DELETED,
+        front="",
+        **values,
+    )
+
+    with pytest.raises(CardNotFoundError):
+        service.delete_active_card(user_id, _short_id(card_id), NOW)
+
+    card = _card(database, card_id)
+    assert card is not None
+    assert card.status is CardStatus.DELETED
+    assert card.front == ""
+
+
+def test_other_user_cannot_probe_deleted_draft_or_tombstone(
+    database: Database,
+    service: CardManagementService,
+) -> None:
+    owner_id = _user(database)
+    other_id = _user(database, external_id="ou_other")
+    draft_id = "eeeeeeee-0000-0000-0000-000000000001"
+    tombstone_id = "ffffffff-0000-0000-0000-000000000002"
+    _active_card(
+        database,
+        user_id=owner_id,
+        card_id=draft_id,
+        status=CardStatus.DELETED,
+        front="旧草稿问题",
+        back="旧草稿答案",
+        tags=["旧标签"],
+        due_at=None,
+    )
+    _active_card(database, user_id=owner_id, card_id=tombstone_id)
+    service.delete_active_card(
+        owner_id,
+        _short_id(tombstone_id),
+        NOW + timedelta(minutes=1),
+    )
+
+    for reference in (_short_id(draft_id), _short_id(tombstone_id)):
+        with pytest.raises(CardNotFoundError):
+            service.delete_active_card(
+                other_id,
+                reference,
+                NOW + timedelta(hours=1),
+            )
+
+    draft = _card(database, draft_id)
+    tombstone = _card(database, tombstone_id)
+    assert draft is not None
+    assert draft.front == "旧草稿问题"
+    assert draft.tags == ["旧标签"]
+    assert tombstone is not None
+    assert tombstone.status is CardStatus.DELETED
+    assert tombstone.front == ""

@@ -233,6 +233,19 @@ class CardManagementService:
         return cards[0]
 
     @staticmethod
+    def _is_scrubbed_tombstone(card: Card) -> bool:
+        return (
+            card.status is CardStatus.DELETED
+            and card.front == ""
+            and card.back == ""
+            and card.tags == []
+            and card.source_quote is None
+            and card.confidence is None
+            and card.fsrs is None
+            and card.due_at is None
+        )
+
+    @staticmethod
     def _resolve_for_delete_in_session(
         session: Session,
         user_id: str,
@@ -240,19 +253,23 @@ class CardManagementService:
     ) -> Card:
         normalized_id = func.lower(func.replace(Card.id, "-", ""))
         cards = session.scalars(
-            select(Card)
-            .where(
+            select(Card).where(
                 Card.user_id == user_id,
                 Card.status.in_([CardStatus.ACTIVE, CardStatus.DELETED]),
                 normalized_id.like(f"{reference}%"),
             )
-            .limit(2)
         ).all()
-        if not cards:
+        candidates = [
+            card
+            for card in cards
+            if card.status is CardStatus.ACTIVE
+            or CardManagementService._is_scrubbed_tombstone(card)
+        ]
+        if not candidates:
             raise CardNotFoundError("未找到匹配的可删除卡片")
-        if len(cards) > 1:
+        if len(candidates) > 1:
             raise CardReferenceAmbiguousError("编号匹配多张可删除卡片")
-        return cards[0]
+        return candidates[0]
 
 
 def _normalize_reference(reference: object) -> str:
