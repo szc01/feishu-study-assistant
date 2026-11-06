@@ -4,6 +4,7 @@ import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import Engine, func, select
@@ -22,12 +23,19 @@ from app.services.study_workflow import (
     ALREADY_ACCEPTED_TEXT,
     ALREADY_DISCARDED_TEXT,
     ANSWER_WRONG_STEP_TEXT,
+    CARD_DELETE_FAILED_TEXT,
+    CARD_DELETED_TEXT,
+    CARD_NOT_FOUND_TEXT,
+    CARD_REFERENCE_AMBIGUOUS_TEXT,
+    CARDS_USAGE_TEXT,
     CONTENT_TOO_LONG_TEXT,
+    DELETE_USAGE_TEXT,
     DISCARD_ACTIVE_CARDS_TEXT,
     DISCARDED_TEXT,
     EMPTY_CONTENT_TEXT,
     GENERATION_FAILED_TEXT,
     NO_ACCEPTABLE_DRAFT_TEXT,
+    NO_ACTIVE_CARD_TEXT,
     NO_ACTIVE_REVIEW_TEXT,
     NO_DRAFT_TO_DISCARD_TEXT,
     NO_DUE_REVIEW_TEXT,
@@ -187,6 +195,10 @@ async def _send(
 def _card_texts(content: OutgoingCard) -> str:
     elements = content.card["elements"]
     return "\n".join(element["text"]["content"] for element in elements)
+
+
+def _short_id(card_id: str) -> str:
+    return card_id.replace("-", "").lower()[:12]
 
 
 @pytest.mark.asyncio
@@ -806,6 +818,7 @@ def _activate_card(
     front: str = "问题",
     back: str = "答案",
     activated_at: datetime = NOW - timedelta(hours=1),
+    card_id: str | None = None,
 ) -> str:
     with database.session() as session:
         source = Source(
@@ -816,6 +829,7 @@ def _activate_card(
         session.add(source)
         session.flush()
         card = Card(
+            id=card_id or str(uuid4()),
             user_id=user_id,
             source_id=source.id,
             front=front,
@@ -1191,3 +1205,284 @@ async def test_help_card_includes_review_commands(
     assert "/rate 1-4" in text
     assert "/stop" in text
     assert "/retry" in text
+    assert "/cards" in text
+    assert "/delete <编号>" in text
+    assert "/delete <编号> confirm" in text
+
+
+@pytest.mark.asyncio
+async def test_cards_lists_only_active_cards_without_answers(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    first_id = _activate_card(
+        database,
+        user_id=user_id,
+        front="什么是 FSRS？",
+        back="SECRET-BACK-ONE",
+    )
+    second_id = _activate_card(
+        database,
+        user_id=user_id,
+        front="主动回忆是什么？",
+        back="SECRET-BACK-TWO",
+    )
+    source_id = _add_source(
+        database,
+        user_id=user_id,
+        message_id=None,
+        status=SourceStatus.ACCEPTED,
+    )
+    draft_id = _add_card(
+        database,
+        user_id=user_id,
+        source_id=source_id,
+        front="草稿问题",
+    )
+
+    content = await _send(workflow, user_id, text="/cards")
+
+    assert isinstance(content, OutgoingText)
+    assert "第 1/1 页，共 2 张 active 卡片" in content.text
+    assert _short_id(first_id) in content.text
+    assert _short_id(second_id) in content.text
+    assert "什么是 FSRS？" in content.text
+    assert "主动回忆是什么？" in content.text
+    assert _short_id(draft_id) not in content.text
+    assert "草稿问题" not in content.text
+    assert "SECRET-BACK-ONE" not in content.text
+    assert "SECRET-BACK-TWO" not in content.text
+    assert "/delete" in content.text
+
+
+@pytest.mark.asyncio
+async def test_cards_paginates_fixed_ten_per_page(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    card_ids = [
+        _activate_card(
+            database,
+            user_id=user_id,
+            front=f"问题 {index}",
+            activated_at=NOW - timedelta(minutes=12 - index),
+        )
+        for index in range(12)
+    ]
+
+    first = await _send(workflow, user_id, text="/cards")
+    second = await _send(workflow, user_id, text="/cards 2")
+
+    assert isinstance(first, OutgoingText)
+    assert isinstance(second, OutgoingText)
+    assert "第 1/2 页，共 12 张 active 卡片" in first.text
+    assert "第 2/2 页，共 12 张 active 卡片" in second.text
+    assert _short_id(card_ids[10]) in second.text
+    assert _short_id(card_ids[11]) in second.text
+    assert _short_id(card_ids[0]) not in second.text
+
+
+@pytest.mark.asyncio
+async def test_cards_returns_fixed_text_for_empty_and_invalid_pages(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    empty_user = _user(database, external_id="ou_empty")
+    user_id = _user(database)
+    _activate_card(database, user_id=user_id)
+
+    assert (
+        await _send(workflow, empty_user, text="/cards")
+    ) == OutgoingText(text=NO_ACTIVE_CARD_TEXT)
+    assert (
+        await _send(workflow, user_id, text="/cards 0")
+    ) == OutgoingText(text=CARDS_USAGE_TEXT)
+    assert (
+        await _send(workflow, user_id, text="/cards 101")
+    ) == OutgoingText(text=CARDS_USAGE_TEXT)
+    assert (
+        await _send(workflow, user_id, text="/cards abc")
+    ) == OutgoingText(text=CARDS_USAGE_TEXT)
+    assert (
+        await _send(workflow, user_id, text="/cards 2")
+    ) == OutgoingText(text=CARDS_USAGE_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_delete_preview_does_not_modify_database(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    card_id = _activate_card(
+        database,
+        user_id=user_id,
+        front="什么是 FSRS？",
+        back="SECRET-BACK",
+    )
+
+    content = await _send(workflow, user_id, text=f"/delete {_short_id(card_id)}")
+
+    assert isinstance(content, OutgoingText)
+    assert "即将删除卡片" in content.text
+    assert _short_id(card_id) in content.text
+    assert "问题：什么是 FSRS？" in content.text
+    assert "confirm 确认删除" in content.text
+    assert "SECRET-BACK" not in content.text
+    assert len(_cards(database, user_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_confirm_removes_card_and_keeps_source(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    card_id = _activate_card(
+        database,
+        user_id=user_id,
+        front="要删除的卡片",
+    )
+    source_count = _source_count(database)
+
+    content = await _send(
+        workflow,
+        user_id,
+        text=f"/delete {_short_id(card_id)} confirm",
+    )
+
+    assert content == OutgoingText(text=CARD_DELETED_TEXT)
+    assert len(_cards(database, user_id)) == 0
+    assert _source_count(database) == source_count
+    assert (
+        await _send(workflow, user_id, text="/review")
+    ) == OutgoingText(text=NO_DUE_REVIEW_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_delete_returns_fixed_usage_and_not_found_texts(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    card_id = _activate_card(database, user_id=user_id)
+
+    assert (
+        await _send(workflow, user_id, text="/delete")
+    ) == OutgoingText(text=DELETE_USAGE_TEXT)
+    assert (
+        await _send(workflow, user_id, text=f"/delete {_short_id(card_id)} maybe")
+    ) == OutgoingText(text=DELETE_USAGE_TEXT)
+    assert (
+        await _send(workflow, user_id, text="/delete zzzzzzzz")
+    ) == OutgoingText(text=DELETE_USAGE_TEXT)
+    assert (
+        await _send(workflow, user_id, text="/delete abcdef12")
+    ) == OutgoingText(text=CARD_NOT_FOUND_TEXT)
+    assert len(_cards(database, user_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_rejects_ambiguous_prefix_without_deleting(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    _activate_card(
+        database,
+        user_id=user_id,
+        card_id="aaaaaaaa-0000-0000-0000-000000000001",
+    )
+    _activate_card(
+        database,
+        user_id=user_id,
+        card_id="aaaaaaaa-1111-0000-0000-000000000002",
+    )
+
+    preview = await _send(workflow, user_id, text="/delete aaaaaaaa")
+    confirmed = await _send(workflow, user_id, text="/delete aaaaaaaa confirm")
+
+    assert preview == OutgoingText(text=CARD_REFERENCE_AMBIGUOUS_TEXT)
+    assert confirmed == OutgoingText(text=CARD_REFERENCE_AMBIGUOUS_TEXT)
+    assert len(_cards(database, user_id)) == 2
+
+
+@pytest.mark.asyncio
+async def test_delete_cannot_cross_user_boundary(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    owner_id = _user(database)
+    other_id = _user(database, external_id="ou_other")
+    card_id = _activate_card(database, user_id=owner_id)
+    reference = _short_id(card_id)
+
+    assert (
+        await _send(workflow, other_id, text=f"/delete {reference} confirm")
+    ) == OutgoingText(text=CARD_NOT_FOUND_TEXT)
+    other_cards = await _send(workflow, other_id, text="/cards")
+
+    assert other_cards == OutgoingText(text=NO_ACTIVE_CARD_TEXT)
+    assert len(_cards(database, owner_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_cards_and_delete_support_backslash_and_case(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    card_id = _activate_card(database, user_id=user_id, front="大小写测试")
+    reference = _short_id(card_id)
+
+    listing = await _send(workflow, user_id, text=r"\CARDS 1")
+    preview = await _send(workflow, user_id, text=rf"\DELETE {reference.upper()}")
+    confirmed = await _send(
+        workflow,
+        user_id,
+        text=rf"\DELETE {reference.upper()} CONFIRM",
+    )
+
+    assert isinstance(listing, OutgoingText)
+    assert reference in listing.text
+    assert isinstance(preview, OutgoingText)
+    assert "即将删除卡片" in preview.text
+    assert confirmed == OutgoingText(text=CARD_DELETED_TEXT)
+    assert len(_cards(database, user_id)) == 0
+
+
+@pytest.mark.asyncio
+async def test_delete_commit_failure_rolls_back_and_hides_card_content(
+    workflow: StudyWorkflowService,
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    user_id = _user(database)
+    card_id = _activate_card(
+        database,
+        user_id=user_id,
+        front="SECRET-QUESTION",
+        back="SECRET-ANSWER",
+    )
+
+    def failing_commit(session: Session) -> None:
+        raise RuntimeError("forced delete commit failure")
+
+    monkeypatch.setattr(Session, "commit", failing_commit)
+
+    with caplog.at_level(logging.ERROR, logger="app.services.study_workflow"):
+        content = await _send(
+            workflow,
+            user_id,
+            text=f"/delete {_short_id(card_id)} confirm",
+        )
+
+    assert content == OutgoingText(text=CARD_DELETE_FAILED_TEXT)
+    monkeypatch.undo()
+    assert len(_cards(database, user_id)) == 1
+    assert "SECRET-QUESTION" not in caplog.text
+    assert "SECRET-ANSWER" not in caplog.text
+    assert "forced delete commit failure" not in caplog.text

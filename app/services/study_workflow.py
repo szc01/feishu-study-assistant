@@ -20,6 +20,13 @@ from app.db.models import Card, Source
 from app.db.session import Database
 from app.domain.cards import GenerateCardsRequest
 from app.domain.types import CardStatus, SourceStatus, utc_now
+from app.services.card_management_service import (
+    CardManagementService,
+    CardNotFoundError,
+    CardReferenceAmbiguousError,
+    InvalidCardPageError,
+    InvalidCardReferenceError,
+)
 from app.services.review_service import ReviewService
 from app.services.review_session_service import (
     ReviewPrompt,
@@ -61,6 +68,26 @@ REVIEW_COMPLETED_TEXT = (
 REVIEW_STOPPED_TEXT = (
     "已结束本次复习。共复习 {reviewed} 张，剩余到期 {remaining} 张。"
 )
+CARDS_USAGE_TEXT = "用法：/cards 或 /cards <页码>（1-100）。"
+NO_ACTIVE_CARD_TEXT = (
+    "当前没有 active 卡片。发送学习内容并用 /accept 激活后即可查看。"
+)
+CARD_NOT_FOUND_TEXT = "未找到匹配的 active 卡片，请发送 /cards 查看卡片编号。"
+CARD_REFERENCE_AMBIGUOUS_TEXT = "该编号匹配多张卡片，请提供更长的编号前缀。"
+CARD_DELETE_PREVIEW_TEXT = (
+    "即将删除卡片 {reference}\n"
+    "问题：{front}\n\n"
+    "该操作会删除卡片内容、它的复习历史，并结束关联复习会话。\n"
+    "发送 /delete {reference} confirm 确认删除。"
+)
+CARD_DELETED_TEXT = (
+    "卡片已删除。\n"
+    "该卡的复习历史已删除，原学习材料仍保留在来源记录中。"
+)
+CARD_DELETE_FAILED_TEXT = "卡片删除失败，请稍后重试。"
+DELETE_USAGE_TEXT = "用法：/delete <编号> 预览，/delete <编号> confirm 确认删除。"
+CARDS_PAGE_HEADER = "第 {page}/{total_pages} 页，共 {total} 张 active 卡片"
+CARDS_LIST_FOOTER = "发送 /delete <编号> 预览删除。"
 
 
 class StudyWorkflowService:
@@ -71,6 +98,7 @@ class StudyWorkflowService:
         generator: CardGenerator,
         review_service: ReviewService | None = None,
         review_session_service: ReviewSessionService | None = None,
+        card_management_service: CardManagementService | None = None,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         self._database = database
@@ -79,6 +107,10 @@ class StudyWorkflowService:
         self._review_session_service = review_session_service or ReviewSessionService(
             database=database,
             review_service=self._review_service,
+            now=now,
+        )
+        self._card_management = card_management_service or CardManagementService(
+            database=database,
             now=now,
         )
         self._now = now
@@ -238,6 +270,14 @@ class StudyWorkflowService:
             return handle_command(f"/{command}")
         if command == "pending":
             return self._pending(user_id)
+        if command == "cards":
+            return self._cards(user_id, 1)
+        if command.startswith("cards "):
+            return self._cards_with_arguments(user_id, command)
+        if command == "delete":
+            return OutgoingText(text=DELETE_USAGE_TEXT)
+        if command.startswith("delete "):
+            return self._delete(user_id, command)
         if command == "accept":
             return self._accept(user_id)
         if command == "discard":
@@ -398,6 +438,76 @@ class StudyWorkflowService:
                 logger.error("草稿丢弃失败 error_type=%s", type(exc).__name__)
                 return OutgoingText(text=_DISCARD_FAILED_TEXT)
         return OutgoingText(text=DISCARDED_TEXT)
+
+    def _cards_with_arguments(self, user_id: str, command: str) -> OutgoingContent:
+        parts = command.split()
+        if len(parts) != 2 or not parts[1].isdigit():
+            return OutgoingText(text=CARDS_USAGE_TEXT)
+        return self._cards(user_id, int(parts[1]))
+
+    def _cards(self, user_id: str, page: int) -> OutgoingContent:
+        try:
+            card_page = self._card_management.list_active_cards(user_id, page=page)
+        except InvalidCardPageError:
+            return OutgoingText(text=CARDS_USAGE_TEXT)
+        if card_page.total == 0:
+            return OutgoingText(text=NO_ACTIVE_CARD_TEXT)
+
+        lines = [
+            CARDS_PAGE_HEADER.format(
+                page=card_page.page,
+                total_pages=card_page.total_pages,
+                total=card_page.total,
+            )
+        ]
+        lines.extend(
+            f"{index}. {card.reference}  {card.front}"
+            for index, card in enumerate(card_page.cards, start=1)
+        )
+        lines.extend(["", CARDS_LIST_FOOTER])
+        return OutgoingText(text="\n".join(lines))
+
+    def _delete(self, user_id: str, command: str) -> OutgoingContent:
+        parts = command.split()
+        if len(parts) == 2:
+            return self._delete_preview(user_id, parts[1])
+        if len(parts) == 3 and parts[2] == "confirm":
+            return self._delete_confirm(user_id, parts[1])
+        return OutgoingText(text=DELETE_USAGE_TEXT)
+
+    def _delete_preview(self, user_id: str, reference: str) -> OutgoingContent:
+        try:
+            card = self._card_management.resolve_active_card(user_id, reference)
+        except InvalidCardReferenceError:
+            return OutgoingText(text=DELETE_USAGE_TEXT)
+        except CardNotFoundError:
+            return OutgoingText(text=CARD_NOT_FOUND_TEXT)
+        except CardReferenceAmbiguousError:
+            return OutgoingText(text=CARD_REFERENCE_AMBIGUOUS_TEXT)
+        return OutgoingText(
+            text=CARD_DELETE_PREVIEW_TEXT.format(
+                reference=card.reference,
+                front=card.front,
+            )
+        )
+
+    def _delete_confirm(self, user_id: str, reference: str) -> OutgoingContent:
+        try:
+            self._card_management.delete_active_card(
+                user_id,
+                reference,
+                self._now(),
+            )
+        except InvalidCardReferenceError:
+            return OutgoingText(text=DELETE_USAGE_TEXT)
+        except CardNotFoundError:
+            return OutgoingText(text=CARD_NOT_FOUND_TEXT)
+        except CardReferenceAmbiguousError:
+            return OutgoingText(text=CARD_REFERENCE_AMBIGUOUS_TEXT)
+        except Exception as exc:
+            logger.error("卡片删除失败 error_type=%s", type(exc).__name__)
+            return OutgoingText(text=CARD_DELETE_FAILED_TEXT)
+        return OutgoingText(text=CARD_DELETED_TEXT)
 
     def _summary_for_source(self, source_id: str, user_id: str) -> OutgoingContent:
         with self._database.session() as session:

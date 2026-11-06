@@ -31,6 +31,9 @@ def test_help_card_contains_title_description_and_commands() -> None:
     assert any("/ping" in text for text in texts)
     assert any("/help" in text for text in texts)
     assert any("/pending" in text for text in texts)
+    assert any("/cards" in text for text in texts)
+    assert any("/delete <编号>" in text for text in texts)
+    assert any("/delete <编号> confirm" in text for text in texts)
     assert any("/accept" in text for text in texts)
     assert any("/discard" in text for text in texts)
 

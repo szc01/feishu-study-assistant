@@ -78,3 +78,29 @@ def test_parse_command_returns_none_for_plain_text(text: str) -> None:
 )
 def test_parse_command_normalizes_commands(text: str, expected: str) -> None:
     assert parse_command(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("/cards", "cards"),
+        ("\\CARDS", "cards"),
+        ("/cards 2", "cards 2"),
+        ("\\Cards 12", "cards 12"),
+        ("/delete ab12cd34", "delete ab12cd34"),
+        ("\\DELETE AB12CD34", "delete ab12cd34"),
+        (
+            "/delete ab12cd34 confirm",
+            "delete ab12cd34 confirm",
+        ),
+        (
+            "\\Delete AB12CD34 CONFIRM",
+            "delete ab12cd34 confirm",
+        ),
+    ],
+)
+def test_parse_command_normalizes_card_management_commands(
+    text: str,
+    expected: str,
+) -> None:
+    assert parse_command(text) == expected
