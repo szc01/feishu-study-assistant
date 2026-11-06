@@ -14,6 +14,8 @@ _DOCKERIGNORE_ENTRIES = {
     ".env",
     ".venv",
     "data",
+    "backups",
+    "backup.log",
     ".edge-*",
     "__pycache__",
     ".pytest_cache",
