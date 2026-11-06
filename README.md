@@ -1,5 +1,98 @@
 # 飞书学习助手
 
+> 面向个人学习场景的飞书智能复习助手：将学习材料转成记忆卡片，使用 FSRS 安排复习，并通过飞书私聊完成主动回忆、评分和每日提醒。
+
+**项目状态：** MVP 已完成并部署验证
+
+**运行方式：** 飞书长连接 worker + FastAPI 健康检查 + SQLite 单机存储
+
+**适用场景：** 个人学习、课程复习、面试知识巩固
+
+## 项目概览
+
+用户只需把学习内容发送到飞书机器人私聊。系统会异步调用 OpenAI-compatible 模型，将内容拆成问答卡片，并在用户确认后进入 FSRS 复习流程。
+
+项目重点不是简单调用模型，而是处理真实机器人服务中的工程问题：
+
+- 飞书长连接回调与 AI 调用隔离；
+- 事件幂等、租约、claim token 和启动恢复；
+- FSRS 复习状态与卡片、日志的事务一致性；
+- 每日提醒的时区、补发窗口和发送幂等；
+- SIGTERM 优雅关闭和运行期自动重连；
+- SQLite WAL、迁移、在线备份和恢复校验。
+
+## 核心功能
+
+| 能力 | 说明 |
+| --- | --- |
+| 学习内容转卡片 | 支持 Mock 和 OpenAI-compatible LLM，校验卡片结构与原文引用 |
+| 草稿管理 | `/pending`、`/accept`、`/discard`、`/retry` |
+| 主动回忆 | `/review`、`/answer`，先回忆再查看答案 |
+| 记忆排期 | 使用 FSRS，根据 `1-4` 评分计算下一次到期时间 |
+| 每日提醒 | APScheduler 每分钟扫描，按用户时区在补发窗口内发送一次 |
+| 事件恢复 | 持久化 payload 与 claim token，worker 启动时恢复遗留事件 |
+| 运维能力 | Docker Compose、systemd、生产预检、备份、恢复和日志轮转 |
+| 质量保障 | Ruff、mypy、pytest、Alembic upgrade/downgrade 和覆盖率测试 |
+
+## 技术栈
+
+| 分类 | 技术 |
+| --- | --- |
+| 语言与框架 | Python 3.12、FastAPI、Pydantic v2 |
+| 飞书接入 | lark-oapi 1.7.5、WebSocket 长连接、`im.message.receive_v1` |
+| AI 接入 | OpenAI-compatible Chat Completions、httpx、结构化 JSON 校验 |
+| 记忆算法 | Py-FSRS 6.3.2 |
+| 数据层 | SQLite WAL、SQLAlchemy 2、Alembic |
+| 调度与异步 | APScheduler、asyncio、独立 workflow executor |
+| 部署与运维 | Docker Compose、systemd、cron、SQLite 在线备份 |
+| 质量工具 | pytest、pytest-cov、Ruff、mypy |
+
+## 工程亮点
+
+- **可靠事件处理：** 同步 claim 后才返回飞书回调，payload 和 token 持久化，旧 token 不能覆盖新领取者。
+- **崩溃恢复：** 启动时恢复 `processing` 或 `failed` 且未达到总尝试上限的事件，语义为 at-least-once。
+- **异步隔离：** 飞书回调只做短暂数据库 claim，AI 请求在独立 executor 事件循环中串行执行。
+- **复习一致性：** 卡片 FSRS 状态、到期时间、复习日志和会话在同一事务内提交。
+- **提醒幂等：** 使用用户、本地日期和提醒类型唯一约束，避免同一天重复发送。
+- **可验证运维：** 提供生产预检、SIGTERM 验证、备份恢复和容器权限检查。
+
+## 适用边界与已知限制
+
+- 目标用户规模为个人或小规模单机使用，不宣称生产级高并发或高可用。
+- 数据库使用单机 SQLite，不支持多实例共享写入和水平扩容。
+- 飞书 worker 必须保持单实例，否则可能重复消费事件、回复和提醒。
+- 当前只处理飞书私聊文本，不支持群聊 @机器人、图片、文件和交互卡片按钮。
+- 事件恢复语义为 at-least-once，在发送成功后、完成状态写入前崩溃时可能重复回复。
+- 启动恢复单次最多处理 50 条遗留事件，更大积压需要再次启动 worker。
+- 移动端目前使用文本命令作为完整交互路径，不依赖交互卡片回调。
+- 微信入口、管理后台、完整出站 outbox 和多租户权限系统尚未实现。
+
+## 最近验收结果
+
+```text
+自动化测试：706 passed, 5 skipped
+覆盖率：约 94%
+Python 源码：53 个文件通过 mypy
+数据库迁移：0007 (head)
+Docker Compose：配置通过
+真实飞书：长连接、卡片生成、复习、提醒和重启恢复已验证
+腾讯云：Ubuntu 24.04 + Docker Compose 单 worker 部署
+```
+
+## 文档导航
+
+- [系统架构](#系统架构)
+- [演示材料与录屏规范](#演示材料与录屏规范)
+- [快速开始](#快速开始)
+- [环境要求](#环境要求)
+- [配置](#配置)
+- [数据库与迁移](#数据库与迁移)
+- [部署与运维](#部署与运维pr6)
+- [测试与代码质量](#测试与代码质量)
+- [项目结构与数据模型](#目录结构)
+
+## 实现摘要
+
 当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期、PR4 飞书机器人基础能力、PR5A 内容工作流、PR5B 复习会话和每日提醒，以及 PR6 生产部署与运维：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、学习内容转卡片草稿、`/pending` / `/accept` / `/discard`、`/review` / `/answer` / `/rate` / `/stop` / `/retry`、复习会话状态机、每日飞书提醒、事件租约、每次投递两次尝试、最多 5 次总尝试与启动恢复。AI 调用在独立线程执行，不阻塞飞书长连接回调。每日提醒由 APScheduler 在 worker 进程内调度，仅运行在飞书 worker，不随 FastAPI 启动。PR6 增加 Docker Compose、systemd 单元、生产预检、SQLite 在线备份与运维文档。PR7A 增加可恢复事件收件箱：持久化事件 payload、claim token，并在 worker 启动时恢复遗留事件；投递语义为 at-least-once。群聊 @机器人、交互卡片按钮、管理页面与完整 outbox 尚未实现。
 
 ## 系统架构
@@ -58,6 +151,100 @@ flowchart LR
 - SQLite 使用 WAL、外键和事务保证一致性，适用于单机部署，不支持水平扩容。
 - FastAPI 与 worker 是独立进程；当前 FastAPI 只提供健康检查，不运行业务定时任务。
 - 每日备份由 cron 或 timer 触发，备份文件与运行数据库分离保存。
+
+## 演示材料与录屏规范
+
+演示材料用于让招聘方在不接触真实飞书租户和密钥的情况下快速理解项目。截图与视频尚未提交时，本节作为制作清单；材料完成后放入 `docs/assets/demo/`，再把对应图片或链接嵌入本 README。
+
+### 推荐截图清单
+
+| 建议文件名 | 展示内容 | 拍摄要求 | 隐私处理 |
+| --- | --- | --- | --- |
+| `01-ping.png` | 私聊发送 `/ping`，机器人返回 `pong` | 同时显示用户消息和机器人回复 | 裁剪其他聊天和联系人信息 |
+| `02-card-generation.png` | 一段学习材料生成卡片草稿摘要 | 材料使用公开、无敏感信息的示例 | 不展示真实学习笔记 |
+| `03-pending-accept.png` | `/pending` 和 `/accept` 的结果 | 能看到卡片数量和接受提示 | 不展示 open_id、chat_id |
+| `04-review-question.png` | `/review` 返回问题和复习提示 | 保留私聊机器人名称和问题内容 | 问题内容使用演示数据 |
+| `05-review-answer.png` | `/answer` 展示答案及评分提示 | 与上一张保持同一张卡片 | 不展示真实账号信息 |
+| `06-rating-summary.png` | `/3` 评分后的下一张或复习摘要 | 说明评分已更新 FSRS 排期 | 隐藏时间和个人姓名 |
+| `07-daily-reminder.png` | 每日提醒文本及到期卡片数量 | 与数据库提醒记录配合截图 | 不展示真实聊天列表 |
+| `08-worker-running.png` | 云端 `docker compose ps` 和启动日志 | 只显示 worker 为 `Up` | 隐藏公网 IP、用户名和实例 ID |
+| `09-backup-restore.png` | 备份文件、`integrity=ok`、revision `0007` | 终端字号清晰，关键行可读 | 不显示数据库内容、密钥或连接串 |
+
+截图规范：
+
+- 使用 1080p 或更高分辨率，不要使用缩略图。
+- 飞书手机截图保持原始比例，终端截图保留必要上下文后裁剪。
+- 每个功能只截一张主图，避免堆叠相似截图。
+- 图上不要出现 App ID、App Secret、API Key、open_id、chat_id、公网 IP、真实姓名或真实学习内容。
+- 图片建议控制在 500KB 到 1MB，上传前可压缩但必须保证文字清晰。
+- 文件统一放在 `docs/assets/demo/`，文件名使用小写英文和连字符。
+
+### 推荐演示视频
+
+目标时长 45 到 60 秒，横屏录制为 16:9；如果只录手机飞书界面，可使用 9:16，但建议在开头叠加项目名称和技术栈。
+
+| 时间 | 画面 | 操作 | 预期结果 |
+| --- | --- | --- | --- |
+| 0-5 秒 | 项目标题和架构图 | 不做操作 | 展示“飞书学习助手”和核心链路 |
+| 5-12 秒 | 飞书私聊 | 发送 `/ping`、`/help` | 收到 `pong` 和帮助卡片 |
+| 12-25 秒 | 飞书私聊 | 发送三到五句公开示例知识 | 收到卡片草稿摘要 |
+| 25-34 秒 | 飞书私聊 | 发送 `/pending`、`/accept` | 查看并激活卡片 |
+| 34-45 秒 | 飞书私聊 | `/review`、`/answer`、`/3` | 完成一次主动回忆和评分 |
+| 45-52 秒 | 飞书私聊 | 发送 `/stop` | 显示复习数量和剩余到期数量 |
+| 52-57 秒 | 飞书私聊 | 展示每日提醒 | 说明每天只发送一次 |
+| 57-60 秒 | 云端终端 | 显示 worker `Up` 和备份校验 | 说明已部署并具备恢复能力 |
+
+录制步骤：
+
+1. 确认云端 worker 为 `Up`，本地 worker 已停止。
+2. 使用测试账号和公开演示资料，清理无关聊天通知。
+3. 开始录屏后先停 1 到 2 秒，再按脚本操作，避免画面跳动过快。
+4. AI 生成时间较长时，可在后期以 2 倍速播放，但要保留“生成中”的完整过程。
+5. 终端画面只展示 `docker compose ps`、关键日志和脱敏后的备份校验结果。
+6. 视频中不要展示 `.env`、密钥、公网 IP、真实用户信息或完整学习笔记。
+7. 导出 H.264 MP4，1080p，文件尽量小于 50MB；较大的视频上传到 B 站、YouTube 私有链接或 GitHub Release，不要直接提交到普通 Git 仓库。
+
+建议在完成截图和视频后替换以下占位内容。不要在文件尚未存在时提前加入图片链接，避免 README 出现破图。
+
+```markdown
+![飞书卡片生成](docs/assets/demo/02-card-generation.png)
+![飞书复习](docs/assets/demo/04-review-question.png)
+
+[观看 60 秒演示视频](https://你的演示视频地址)
+```
+
+### 演示前检查
+
+- [ ] 云端 worker `Up`
+- [ ] 本地 worker 已停止
+- [ ] 飞书 `/ping` 返回 `pong`
+- [ ] 至少有一张可复习卡片
+- [ ] 截图和视频已删除密钥、账号和公网 IP
+- [ ] 演示视频链接可被无痕窗口访问
+
+## 快速开始
+
+本地开发可使用 Mock 生成器，不需要真实 LLM：
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
+cp .env.example .env
+alembic upgrade head
+
+uvicorn app.main:app --workers 1 --host 127.0.0.1 --port 8000
+```
+
+另一个终端启动飞书 worker：
+
+```bash
+python -m app.channels.feishu.worker
+```
+
+本地开发可先保持 `FEISHU_ENABLED=false`，只验证数据库、迁移和测试。真实飞书联调需要配置 App ID、App Secret、机器人能力、长连接事件订阅和消息权限，详见 [`deploy/feishu-smoke-test.md`](deploy/feishu-smoke-test.md)。
+
+Docker Compose 部署、生产预检、备份恢复和 systemd 方式见[部署与运维](#部署与运维pr6)及 [`deploy/README.md`](deploy/README.md)。
 
 ## 环境要求
 
