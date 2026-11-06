@@ -4,6 +4,7 @@ import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.db.engine import create_engine_from_url
 from app.db.models import Card, ReviewLog, ReviewSession, Source, User
 from app.db.session import Database
+from app.domain.cards import Confidence
 from app.domain.types import CardStatus, ReviewSessionStatus, SourceStatus
 from app.services.card_management_service import (
     CardManagementService,
@@ -56,11 +58,15 @@ def _user(database: Database, external_id: str = "ou_1") -> str:
         return user.id
 
 
-def _source(database: Database, user_id: str) -> str:
+def _source(
+    database: Database,
+    user_id: str,
+    content: str = "来源原文保持",
+) -> str:
     with database.session() as session:
         source = Source(
             user_id=user_id,
-            content="来源原文保持",
+            content=content,
             status=SourceStatus.ACCEPTED,
         )
         session.add(source)
@@ -79,6 +85,10 @@ def _active_card(
     due_at: datetime | None = NOW,
     created_at: datetime | None = None,
     status: CardStatus = CardStatus.ACTIVE,
+    tags: list[str] | None = None,
+    source_quote: str | None = None,
+    confidence: Confidence | None = None,
+    fsrs: dict[str, Any] | None = None,
 ) -> str:
     with database.session() as session:
         card = Card(
@@ -88,6 +98,10 @@ def _active_card(
             front=front,
             back=back,
             status=status,
+            tags=tags or [],
+            source_quote=source_quote,
+            confidence=confidence,
+            fsrs=fsrs,
             due_at=due_at,
             created_at=created_at or NOW,
             updated_at=created_at or NOW,
@@ -115,6 +129,11 @@ def _short_id(card_id: str) -> str:
 def _cards(database: Database) -> list[Card]:
     with database.session() as session:
         return list(session.scalars(select(Card).order_by(Card.id.asc())))
+
+
+def _card(database: Database, card_id: str) -> Card | None:
+    with database.session() as session:
+        return session.scalar(select(Card).where(Card.id == card_id))
 
 
 def _session(database: Database, user_id: str) -> ReviewSession | None:
@@ -278,7 +297,7 @@ def test_resolve_isolates_other_users_cards(
     assert len(_cards(database)) == 1
 
 
-def test_ambiguous_prefix_is_rejected_without_deleting(
+def test_ambiguous_active_prefix_is_rejected_without_deleting(
     database: Database,
     service: CardManagementService,
 ) -> None:
@@ -293,7 +312,34 @@ def test_ambiguous_prefix_is_rejected_without_deleting(
     with pytest.raises(CardReferenceAmbiguousError):
         service.delete_active_card(user_id, "aaaaaaaa", NOW)
 
-    assert len(_cards(database)) == 2
+    assert all(card.status is CardStatus.ACTIVE for card in _cards(database))
+
+
+def test_ambiguous_active_and_deleted_prefix_is_rejected(
+    database: Database,
+    service: CardManagementService,
+) -> None:
+    user_id = _user(database)
+    active_id = "bbbbbbbb-0000-0000-0000-000000000001"
+    deleted_id = "bbbbbbbb-1111-0000-0000-000000000002"
+    _active_card(database, user_id=user_id, card_id=active_id, front="仍激活")
+    _active_card(
+        database,
+        user_id=user_id,
+        card_id=deleted_id,
+        status=CardStatus.DELETED,
+        front="",
+        back="",
+        due_at=None,
+    )
+
+    with pytest.raises(CardReferenceAmbiguousError):
+        service.delete_active_card(user_id, "bbbbbbbb", NOW)
+
+    active_card = _card(database, active_id)
+    assert active_card is not None
+    assert active_card.front == "仍激活"
+    assert _card(database, deleted_id) is not None
 
 
 def test_resolve_does_not_delete_card(
@@ -305,44 +351,110 @@ def test_resolve_does_not_delete_card(
 
     service.resolve_active_card(user_id, _short_id(card_id))
 
-    assert len(_cards(database)) == 1
+    assert _card(database, card_id) is not None
 
 
-def test_delete_removes_only_target_active_card(
+def test_delete_keeps_cleared_tombstone_and_other_active_card(
     database: Database,
     service: CardManagementService,
 ) -> None:
     user_id = _user(database)
-    target_id = _active_card(database, user_id=user_id, front="待删除")
+    source_id = _source(database, user_id)
+    target_id = _active_card(
+        database,
+        user_id=user_id,
+        source_id=source_id,
+        front="待删除",
+        back="SECRET-BACK",
+        tags=["SECRET-TAG"],
+        source_quote="SECRET-QUOTE",
+        confidence=Confidence.HIGH,
+        fsrs={"secret": "SECRET-FSRS"},
+    )
     kept_id = _active_card(database, user_id=user_id, front="保留")
+    moment = NOW + timedelta(minutes=1)
 
-    result = service.delete_active_card(user_id, _short_id(target_id), NOW)
+    result = service.delete_active_card(user_id, _short_id(target_id), moment)
 
-    remaining = _cards(database)
+    target = _card(database, target_id)
+    kept = _card(database, kept_id)
     assert result.reference == _short_id(target_id)
     assert result.session_abandoned is False
-    assert [card.id for card in remaining] == [kept_id]
+    assert result.already_deleted is False
+    assert target is not None
+    assert target.status is CardStatus.DELETED
+    assert target.front == ""
+    assert target.back == ""
+    assert target.tags == []
+    assert target.source_quote is None
+    assert target.confidence is None
+    assert target.fsrs is None
+    assert target.due_at is None
+    assert target.updated_at == moment
+    assert target.source_id == source_id
+    assert kept is not None
+    assert kept.status is CardStatus.ACTIVE
+    assert kept.front == "保留"
 
 
-@pytest.mark.parametrize(
-    "status",
-    [CardStatus.DRAFT, CardStatus.SUSPENDED, CardStatus.DELETED],
-)
-def test_delete_rejects_non_active_cards(
+@pytest.mark.parametrize("status", [CardStatus.DRAFT, CardStatus.SUSPENDED])
+def test_delete_ignores_draft_and_suspended_cards(
     database: Database,
     service: CardManagementService,
     status: CardStatus,
 ) -> None:
     user_id = _user(database)
-    card_id = _active_card(database, user_id=user_id, status=status, due_at=None)
+    card_id = _active_card(
+        database,
+        user_id=user_id,
+        status=status,
+        due_at=None,
+        front="不可删除",
+    )
 
     with pytest.raises(CardNotFoundError):
         service.delete_active_card(user_id, _short_id(card_id), NOW)
 
-    assert len(_cards(database)) == 1
+    card = _card(database, card_id)
+    assert card is not None
+    assert card.status is status
+    assert card.front == "不可删除"
 
 
-def test_delete_cascades_review_logs_and_keeps_source(
+def test_repeated_confirm_returns_already_deleted_without_changes(
+    database: Database,
+    service: CardManagementService,
+) -> None:
+    user_id = _user(database)
+    card_id = _active_card(
+        database,
+        user_id=user_id,
+        front="待删除",
+        due_at=NOW - timedelta(minutes=1),
+    )
+
+    first_moment = NOW + timedelta(minutes=1)
+    first = service.delete_active_card(user_id, _short_id(card_id), first_moment)
+    before = _card(database, card_id)
+    second = service.delete_active_card(
+        user_id,
+        _short_id(card_id),
+        NOW + timedelta(hours=1),
+    )
+    after = _card(database, card_id)
+
+    assert first.already_deleted is False
+    assert second.already_deleted is True
+    assert second.session_abandoned is False
+    assert after is not None
+    assert after.status is CardStatus.DELETED
+    assert after.front == ""
+    assert after.updated_at == first_moment
+    assert before is not None
+    assert after.updated_at == before.updated_at
+
+
+def test_delete_removes_review_logs_and_keeps_source(
     database: Database,
     service: CardManagementService,
 ) -> None:
@@ -366,6 +478,7 @@ def test_delete_cascades_review_logs_and_keeps_source(
     service.delete_active_card(user_id, _short_id(card_id), NOW)
 
     assert _log_count(database) == 0
+    assert _card(database, card_id) is not None
     with database.session() as session:
         source = session.scalar(select(Source).where(Source.id == source_id))
         assert source is not None
@@ -396,6 +509,9 @@ def test_delete_current_card_abandons_active_session(
     assert session_row.current_card_id is None
     assert session_row.version == 2
     assert session_row.updated_at == moment
+    tombstone = _card(database, card_id)
+    assert tombstone is not None
+    assert tombstone.status is CardStatus.DELETED
 
 
 def test_delete_non_current_card_keeps_session(
@@ -427,6 +543,9 @@ def test_delete_non_current_card_keeps_session(
     assert after.status is ReviewSessionStatus.ACTIVE
     assert after.current_card_id == first_id
     assert after.version == 1
+    tombstone = _card(database, second_id)
+    assert tombstone is not None
+    assert tombstone.status is CardStatus.DELETED
 
 
 def test_deleted_card_is_not_due_or_reviewable(
@@ -448,9 +567,12 @@ def test_deleted_card_is_not_due_or_reviewable(
     assert due_cards == []
     prompt = review.start(user_id)
     assert prompt.kind is ReviewPromptKind.NO_DUE
+    tombstone = _card(database, card_id)
+    assert tombstone is not None
+    assert tombstone.status is CardStatus.DELETED
 
 
-def test_delete_rolls_back_when_commit_fails(
+def test_delete_rolls_back_content_logs_and_session(
     database: Database,
     service: CardManagementService,
     monkeypatch: pytest.MonkeyPatch,
@@ -459,10 +581,31 @@ def test_delete_rolls_back_when_commit_fails(
     card_id = _active_card(
         database,
         user_id=user_id,
+        front="SECRET-QUESTION",
+        back="SECRET-ANSWER",
+        tags=["SECRET-TAG"],
+        source_quote="SECRET-QUOTE",
+        confidence=Confidence.HIGH,
+        fsrs={"secret": "SECRET-FSRS"},
         due_at=NOW - timedelta(minutes=1),
     )
     review = ReviewSessionService(database=database, now=lambda: NOW)
     review.start(user_id)
+    session_row = _session(database, user_id)
+    assert session_row is not None
+    with database.session() as session:
+        session.add(
+            ReviewLog(
+                card_id=card_id,
+                user_id=user_id,
+                session_id=session_row.id,
+                rating=3,
+                reviewed_at=NOW - timedelta(days=1),
+                due_before=NOW - timedelta(days=1),
+                due_after=NOW,
+            )
+        )
+        session.commit()
 
     def failing_commit(session: Session) -> None:
         raise RuntimeError("forced delete commit failure")
@@ -473,25 +616,57 @@ def test_delete_rolls_back_when_commit_fails(
         service.delete_active_card(user_id, _short_id(card_id), NOW)
 
     monkeypatch.undo()
-    assert len(_cards(database)) == 1
-    session_row = _session(database, user_id)
-    assert session_row is not None
-    assert session_row.status is ReviewSessionStatus.ACTIVE
-    assert session_row.current_card_id == card_id
-    assert session_row.version == 1
+    card = _card(database, card_id)
+    assert card is not None
+    assert card.status is CardStatus.ACTIVE
+    assert card.front == "SECRET-QUESTION"
+    assert card.back == "SECRET-ANSWER"
+    assert card.tags == ["SECRET-TAG"]
+    assert card.source_quote == "SECRET-QUOTE"
+    assert card.confidence is Confidence.HIGH
+    assert card.fsrs == {"secret": "SECRET-FSRS"}
+    assert card.due_at == NOW - timedelta(minutes=1)
+    assert _log_count(database) == 1
+    after = _session(database, user_id)
+    assert after is not None
+    assert after.status is ReviewSessionStatus.ACTIVE
+    assert after.current_card_id == card_id
+    assert after.version == 1
 
 
-def test_operations_do_not_log_fronts_or_backs(
+def test_other_user_cannot_match_tombstone(
+    database: Database,
+    service: CardManagementService,
+) -> None:
+    owner_id = _user(database)
+    other_id = _user(database, external_id="ou_other")
+    card_id = _active_card(database, user_id=owner_id)
+    reference = _short_id(card_id)
+    service.delete_active_card(owner_id, reference, NOW)
+
+    with pytest.raises(CardNotFoundError):
+        service.delete_active_card(other_id, reference, NOW + timedelta(hours=1))
+
+    tombstone = _card(database, card_id)
+    assert tombstone is not None
+    assert tombstone.status is CardStatus.DELETED
+    assert tombstone.front == ""
+
+
+def test_operations_do_not_log_card_or_source_content(
     database: Database,
     service: CardManagementService,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     user_id = _user(database)
+    source_id = _source(database, user_id, content="SECRET-SOURCE")
     card_id = _active_card(
         database,
         user_id=user_id,
+        source_id=source_id,
         front="SECRET-QUESTION",
         back="SECRET-ANSWER",
+        tags=["SECRET-TAG"],
     )
 
     with caplog.at_level(logging.DEBUG):
@@ -500,5 +675,10 @@ def test_operations_do_not_log_fronts_or_backs(
         service.delete_active_card(user_id, _short_id(card_id), NOW)
 
     assert page.total == 1
-    assert "SECRET-QUESTION" not in caplog.text
-    assert "SECRET-ANSWER" not in caplog.text
+    for secret in (
+        "SECRET-QUESTION",
+        "SECRET-ANSWER",
+        "SECRET-TAG",
+        "SECRET-SOURCE",
+    ):
+        assert secret not in caplog.text

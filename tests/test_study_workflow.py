@@ -1354,11 +1354,43 @@ async def test_delete_confirm_removes_card_and_keeps_source(
     )
 
     assert content == OutgoingText(text=CARD_DELETED_TEXT)
-    assert len(_cards(database, user_id)) == 0
+    cards = _cards(database, user_id)
+    assert len(cards) == 1
+    assert cards[0].status is CardStatus.DELETED
+    assert cards[0].front == ""
+    assert cards[0].back == ""
     assert _source_count(database) == source_count
+    assert (
+        await _send(workflow, user_id, text="/cards")
+    ) == OutgoingText(text=NO_ACTIVE_CARD_TEXT)
     assert (
         await _send(workflow, user_id, text="/review")
     ) == OutgoingText(text=NO_DUE_REVIEW_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_delete_confirm_is_idempotent_for_retried_event(
+    workflow: StudyWorkflowService,
+    database: Database,
+) -> None:
+    user_id = _user(database)
+    card_id = _activate_card(database, user_id=user_id, front="幂等删除")
+    command = f"/delete {_short_id(card_id)} confirm"
+
+    first = await _send(workflow, user_id, text=command)
+    second = await _send(
+        workflow,
+        user_id,
+        message_id="om_retry",
+        text=command,
+    )
+
+    assert first == OutgoingText(text=CARD_DELETED_TEXT)
+    assert second == OutgoingText(text=CARD_DELETED_TEXT)
+    cards = _cards(database, user_id)
+    assert len(cards) == 1
+    assert cards[0].status is CardStatus.DELETED
+    assert cards[0].front == ""
 
 
 @pytest.mark.asyncio
@@ -1450,7 +1482,10 @@ async def test_cards_and_delete_support_backslash_and_case(
     assert isinstance(preview, OutgoingText)
     assert "即将删除卡片" in preview.text
     assert confirmed == OutgoingText(text=CARD_DELETED_TEXT)
-    assert len(_cards(database, user_id)) == 0
+    cards = _cards(database, user_id)
+    assert len(cards) == 1
+    assert cards[0].status is CardStatus.DELETED
+    assert cards[0].front == ""
 
 
 @pytest.mark.asyncio

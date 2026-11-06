@@ -4,10 +4,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
-from app.db.models import Card, ReviewSession
+from app.db.models import Card, ReviewLog, ReviewSession
 from app.db.session import Database
 from app.domain.types import CardStatus, ReviewSessionStatus, utc_now
 from app.scheduling.fsrs_adapter import normalize_utc
@@ -60,6 +60,7 @@ class CardPage:
 class CardDeletionResult:
     reference: str
     session_abandoned: bool
+    already_deleted: bool = False
 
 
 class CardManagementService:
@@ -130,28 +131,64 @@ class CardManagementService:
         moment = self._now() if now is None else normalize_utc(now)
 
         with self._database.session() as session:
-            card = self._resolve_in_session(session, user_id, normalized)
-            active_session = session.scalar(
-                select(ReviewSession).where(
+            card = self._resolve_for_delete_in_session(
+                session,
+                user_id,
+                normalized,
+            )
+            reference_value = _short_reference(card.id)
+            if card.status is CardStatus.DELETED:
+                return CardDeletionResult(
+                    reference=reference_value,
+                    session_abandoned=False,
+                    already_deleted=True,
+                )
+
+            session_abandoned = (
+                session.scalar(
+                    select(ReviewSession.id)
+                    .where(
+                        ReviewSession.user_id == user_id,
+                        ReviewSession.current_card_id == card.id,
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+            session.execute(
+                update(ReviewSession)
+                .where(
                     ReviewSession.user_id == user_id,
-                    ReviewSession.status == ReviewSessionStatus.ACTIVE,
+                    ReviewSession.current_card_id == card.id,
+                )
+                .values(
+                    status=ReviewSessionStatus.ABANDONED,
+                    current_card_id=None,
+                    version=ReviewSession.version + 1,
+                    updated_at=moment,
                 )
             )
-            session_abandoned = False
-            if active_session is not None and active_session.current_card_id == card.id:
-                active_session.status = ReviewSessionStatus.ABANDONED
-                active_session.current_card_id = None
-                active_session.version += 1
-                active_session.updated_at = moment
-                session.flush()
-                session_abandoned = True
+            session.execute(
+                delete(ReviewLog).where(
+                    ReviewLog.card_id == card.id,
+                    ReviewLog.user_id == user_id,
+                )
+            )
 
-            reference_value = _short_reference(card.id)
-            session.delete(card)
+            card.status = CardStatus.DELETED
+            card.front = ""
+            card.back = ""
+            card.tags = []
+            card.source_quote = None
+            card.confidence = None
+            card.fsrs = None
+            card.due_at = None
+            card.updated_at = moment
             session.commit()
             return CardDeletionResult(
                 reference=reference_value,
                 session_abandoned=session_abandoned,
+                already_deleted=False,
             )
 
     @staticmethod
@@ -193,6 +230,28 @@ class CardManagementService:
             raise CardNotFoundError("未找到匹配的 active 卡片")
         if len(cards) > 1:
             raise CardReferenceAmbiguousError("编号匹配多张 active 卡片")
+        return cards[0]
+
+    @staticmethod
+    def _resolve_for_delete_in_session(
+        session: Session,
+        user_id: str,
+        reference: str,
+    ) -> Card:
+        normalized_id = func.lower(func.replace(Card.id, "-", ""))
+        cards = session.scalars(
+            select(Card)
+            .where(
+                Card.user_id == user_id,
+                Card.status.in_([CardStatus.ACTIVE, CardStatus.DELETED]),
+                normalized_id.like(f"{reference}%"),
+            )
+            .limit(2)
+        ).all()
+        if not cards:
+            raise CardNotFoundError("未找到匹配的可删除卡片")
+        if len(cards) > 1:
+            raise CardReferenceAmbiguousError("编号匹配多张可删除卡片")
         return cards[0]
 
 

@@ -27,7 +27,7 @@
 | --- | --- |
 | 学习内容转卡片 | 支持 Mock 和 OpenAI-compatible LLM，校验卡片结构与原文引用 |
 | 草稿管理 | `/pending`、`/accept`、`/discard`、`/retry` |
-| 卡片浏览与删除 | `/cards` 分页查看 active 卡片；`/delete` 预览并确认物理删除指定卡片 |
+| 卡片浏览与删除 | `/cards` 分页查看 active 卡片；`/delete` 预览并确认清除卡片正文、保留无内容删除标记 |
 | 主动回忆 | `/review`、`/answer`，先回忆再查看答案 |
 | 记忆排期 | 使用 FSRS，根据 `1-4` 评分计算下一次到期时间 |
 | 每日提醒 | APScheduler 每分钟扫描，按用户时区在补发窗口内发送一次 |
@@ -66,14 +66,14 @@
 - 事件恢复语义为 at-least-once，在发送成功后、完成状态写入前崩溃时可能重复回复。
 - 启动恢复单次最多处理 50 条遗留事件，更大积压需要再次启动 worker。
 - 移动端目前使用文本命令作为完整交互路径，不依赖交互卡片回调。
-- 微信入口、管理后台、完整出站 outbox 和多租户权限系统尚未实现。
+- 群聊或其他渠道入口、管理后台、完整出站 outbox 和多租户权限系统尚未实现。
 
 ## 最近验收结果
 
 ```text
-自动化测试：751 passed, 5 skipped
+自动化测试：755 passed, 5 skipped
 覆盖率：约 94%
-Python 源码：53 个文件通过 mypy
+Python 源码：54 个文件通过 mypy
 数据库迁移：0007 (head)
 Docker Compose：配置通过
 真实飞书：长连接、卡片生成、复习、提醒和重启恢复已验证
@@ -94,7 +94,7 @@ Docker Compose：配置通过
 
 ## 实现摘要
 
-当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期、PR4 飞书机器人基础能力、PR5A 内容工作流、PR5B 复习会话和每日提醒，以及 PR6 生产部署与运维：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、学习内容转卡片草稿、`/pending` / `/accept` / `/discard`、`/review` / `/answer` / `/rate` / `/stop` / `/retry`、复习会话状态机、每日飞书提醒、事件租约、每次投递两次尝试、最多 5 次总尝试与启动恢复。AI 调用在独立线程执行，不阻塞飞书长连接回调。每日提醒由 APScheduler 在 worker 进程内调度，仅运行在飞书 worker，不随 FastAPI 启动。PR6 增加 Docker Compose、systemd 单元、生产预检、SQLite 在线备份与运维文档。PR7A 增加可恢复事件收件箱：持久化事件 payload、claim token，并在 worker 启动时恢复遗留事件；投递语义为 at-least-once。PR8 增加文本卡片管理：`/cards` 分页查看 active 卡片，`/delete` 预览并以 `/delete <编号> confirm` 物理删除指定卡片，同时清理其复习历史并按需放弃关联复习会话，来源原文保留。群聊 @机器人、交互卡片按钮、管理页面与完整 outbox 尚未实现。
+当前仓库已包含 PR1 基础设施、PR2 AI 卡片生成、PR3 FSRS 复习排期、PR4 飞书机器人基础能力、PR5A 内容工作流、PR5B 复习会话和每日提醒，以及 PR6 生产部署与运维：提供 FastAPI 应用骨架、配置、SQLite 数据层、Alembic 迁移、健康检查、可替换的卡片草稿生成器、卡片激活与复习评分，以及飞书私聊文本消息接收、学习内容转卡片草稿、`/pending` / `/accept` / `/discard`、`/review` / `/answer` / `/rate` / `/stop` / `/retry`、复习会话状态机、每日飞书提醒、事件租约、每次投递两次尝试、最多 5 次总尝试与启动恢复。AI 调用在独立线程执行，不阻塞飞书长连接回调。每日提醒由 APScheduler 在 worker 进程内调度，仅运行在飞书 worker，不随 FastAPI 启动。PR6 增加 Docker Compose、systemd 单元、生产预检、SQLite 在线备份与运维文档。PR7A 增加可恢复事件收件箱：持久化事件 payload、claim token，并在 worker 启动时恢复遗留事件；投递语义为 at-least-once。PR8 增加文本卡片管理：`/cards` 分页查看 active 卡片，`/delete` 预览并以 `/delete <编号> confirm` 清除卡片正文、保留无内容删除标记，同时清理其复习历史并按需放弃关联复习会话；首次和重复 confirm 均为幂等成功，来源原文保留。群聊 @机器人、交互卡片按钮、管理页面与完整 outbox 尚未实现。
 
 ## 系统架构
 
@@ -170,7 +170,7 @@ flowchart LR
 | `07-daily-reminder.png` | 每日提醒文本及到期卡片数量 | 与数据库提醒记录配合截图 | 不展示真实聊天列表 |
 | `08-worker-running.png` | 云端 `docker compose ps` 和启动日志 | 只显示 worker 为 `Up` | 隐藏公网 IP、用户名和实例 ID |
 | `09-backup-restore.png` | 备份文件、`integrity=ok`、revision `0007` | 终端字号清晰，关键行可读 | 不显示数据库内容、密钥或连接串 |
-| `10-card-management.png` | `/cards` 列表、删除预览和确认成功结果 | 三张画面使用同一演示卡片 | 不展示真实卡片正文或用户标识 |
+| `10-card-management.png` | `/cards` 列表、删除预览、确认成功，以及重复 confirm 的幂等成功结果 | 画面使用同一演示卡片；可补拍一次重复 confirm 说明重试幂等 | 不展示真实卡片正文或用户标识 |
 
 截图规范：
 
@@ -432,7 +432,7 @@ python -m app.channels.feishu.worker
 | `/pending` 或 `\pending` | 当前草稿摘要卡片；没有草稿时返回固定提示 |
 | `/cards` 或 `\cards` | 分页列出当前用户的 active 卡片，每页 10 张，显示短编号和问题摘要 |
 | `/delete <编号>` 或 `\delete <编号>` | 预览待删除卡片；不修改数据库 |
-| `/delete <编号> confirm` | 确认物理删除该 active 卡片 |
+| `/delete <编号> confirm` | 清除该 active 卡片的正文并保留无内容删除标记；重复 confirm 幂等成功 |
 | `/accept` 或 `\accept` | 激活当前草稿中的全部卡片，返回激活数量并提示后续 `/review` |
 | `/discard` 或 `\discard` | 丢弃当前 `pending` 或 `drafted` 来源；存在激活卡片时拒绝并提示 `/accept` |
 | `/review` 或 `\review` | 开始或恢复复习会话；返回当前卡片问题或答案 |
@@ -444,9 +444,9 @@ python -m app.channels.feishu.worker
 
 命令会去除首尾空白且大小写不敏感。未知命令返回固定提示，不回显用户输入。群聊消息直接忽略；群聊 @机器人、`card.action.trigger` 和按钮交互尚未实现。
 
-卡片短编号取 UUID 去掉连字符后的前 12 位小写十六进制字符；`/delete` 接受 8–32 位十六进制前缀，必须唯一匹配当前用户的 active 卡片。编号冲突时返回固定提示且不删除任何卡片；`/cards` 和 `/delete` 只查询当前用户、状态为 `active` 的卡片，不显示完整 UUID、open_id 或 chat_id。
+卡片短编号取 UUID 去掉连字符后的前 12 位小写十六进制字符；`/delete` 接受 8–32 位十六进制前缀。预览只匹配当前用户的 `active` 卡片；confirm 为支持重试幂等，可匹配当前用户的 `active` 卡片或无内容删除标记，但 draft、suspended 等其他状态不参与匹配。编号冲突时返回固定提示且不修改任何数据；`/cards` 只列出当前用户的 `active` 卡片，所有响应都不显示完整 UUID、open_id 或 chat_id。
 
-`/delete <编号> confirm` 在同一事务内物理删除卡片及其复习历史；如果该卡正被当前复习会话使用，会话会同时标记为 `abandoned`、清空 `current_card_id` 并递增版本。删除卡片不会删除 `sources.content` 中的原学习材料，也不会修改提醒历史；后续 `/review` 和每日到期数量自然不再包含该卡。来源原文管理留待后续 `/sources`、`/delete-source` 单独设计，本功能不会静默删除来源。
+`/delete <编号> confirm` 在同一事务内清除卡片正文并保留无内容删除标记：`front` / `back` 置空，`tags`、`source_quote`、`confidence`、`fsrs`、`due_at` 清空，同时物理删除该卡的复习历史；如果该卡正被复习会话使用，所有关联会话会标记为 `abandoned`、清空 `current_card_id` 并递增版本。首次删除和重复 confirm 都返回相同的幂等成功结果，因此 Feishu 回复失败后的事件重试不会退化为“卡片不存在”。删除只作用于卡片，不会删除 `sources.content` 中的原学习材料或既有备份，也不会修改提醒历史；后续 `/cards`、`/review` 和每日到期数量自然不再包含该卡。来源原文管理留待后续 `/sources`、`/delete-source` 单独设计，本功能不会静默删除来源。
 
 帮助卡片和草稿摘要卡片只包含标题、说明和纯文本元素，不包含按钮或回调数据，因此 PR5A 仍不实现 `card.action.trigger`。
 

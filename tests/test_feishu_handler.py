@@ -5,6 +5,7 @@ import inspect
 import logging
 from collections.abc import Iterator
 from concurrent.futures import Future
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +24,10 @@ from app.channels.feishu.commands import PONG_TEXT
 from app.channels.feishu.errors import FeishuDeliveryError
 from app.channels.feishu.handler import MAX_EVENT_ATTEMPTS, FeishuMessageHandler
 from app.db.engine import create_engine_from_url
-from app.db.models import ProcessedEvent, User
+from app.db.models import Card, ProcessedEvent, Source, User
 from app.db.session import Database
-from app.domain.types import ProcessedEventStatus
+from app.domain.types import CardStatus, ProcessedEventStatus, SourceStatus
+from app.services.study_workflow import CARD_DELETED_TEXT, StudyWorkflowService
 
 
 class RecordingSender:
@@ -690,3 +692,70 @@ def test_same_message_with_different_event_id_reaches_workflow_twice(
     assert len(workflow.calls) == 2
     assert _event_count(database) == 2
     assert _user_count(database) == 1
+
+
+def test_delete_retry_after_reply_failure_keeps_single_tombstone(
+    database: Database,
+    sender: RecordingSender,
+) -> None:
+    class UnusedGenerator:
+        async def generate(self, request: Any) -> Any:
+            raise AssertionError("删除命令不应调用卡片生成")
+
+        async def close(self) -> None:
+            pass
+
+    with database.session() as session:
+        user = User(channel="feishu", external_id="ou_1", chat_id="oc_1")
+        session.add(user)
+        session.flush()
+        source = Source(
+            user_id=user.id,
+            content="来源原文保持",
+            status=SourceStatus.ACCEPTED,
+        )
+        session.add(source)
+        session.flush()
+        card = Card(
+            user_id=user.id,
+            source_id=source.id,
+            front="待删除问题",
+            back="SECRET-ANSWER",
+            status=CardStatus.ACTIVE,
+            due_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(card)
+        session.commit()
+        reference = card.id.replace("-", "").lower()[:12]
+
+    sender.failures_remaining = 1
+    workflow = StudyWorkflowService(
+        database=database,
+        generator=UnusedGenerator(),
+    )
+    handler = FeishuMessageHandler(
+        database=database,
+        sender=sender,
+        workflow=workflow,
+        executor=ImmediateExecutor(),
+    )
+
+    handler.handle(
+        _message(
+            event_id="evt-delete-retry",
+            message_id="om_delete",
+            text=f"/delete {reference} confirm",
+        )
+    )
+
+    assert sender.text_replies == [("om_delete", CARD_DELETED_TEXT)]
+    event = _event(database, event_id="evt-delete-retry")
+    assert event is not None
+    assert event.status is ProcessedEventStatus.COMPLETED
+    assert event.attempts == 2
+    with database.session() as session:
+        cards = list(session.scalars(select(Card)))
+    assert len(cards) == 1
+    assert cards[0].status is CardStatus.DELETED
+    assert cards[0].front == ""
+    assert cards[0].back == ""
